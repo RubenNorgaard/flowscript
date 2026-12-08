@@ -268,6 +268,12 @@ class Parser:
         if t.kind == "INDENT":
             raise self.error("unexpected indentation")
         self.check_end()
+        # 'param' and 'require' are declarations only here (contextual: still usable as names)
+        if t.kind == "NAME" and t.value == "param" and self.peek().kind == "KW" \
+                and self.peek().value in TYPE_KEYWORDS:
+            return self.parse_param()
+        if t.kind == "NAME" and t.value == "require":
+            return self.parse_require()
         self.var_hint()
         if t.kind != "KW":
             raise self.error("expected a declaration (extern, event, timer, const, int/float/str/time "
@@ -372,6 +378,40 @@ class Parser:
                 n["handlers"].append(self.attach(self.parse_handler(), note))
             return n
         raise self.error("unexpected '%s' at top level" % kw)
+
+    def parse_param(self):
+        """'param TYPE name = default [in LO..HI]' (a parameter, SPEC 4.5)."""
+        t = self.advance()
+        vtype = self.advance().value
+        name = self.expect_name("parameter name")
+        if not self.is_op("="):
+            raise self.error("a parameter needs a default: 'param %s %s = ...'" % (vtype, name))
+        self.advance()
+        value = self.parse_expr()
+        lo = hi = None
+        if self.tok.kind == "NAME" and self.tok.value == "in":
+            self.advance()
+            lo = self.parse_expr()
+            if not self.is_op(".."):
+                raise self.error("expected '..' between the bounds of the range, e.g. 'in 0..100'")
+            self.advance()
+            hi = self.parse_expr()
+        n = self.node("param", t, name=name, vtype=vtype, value=value)
+        if lo is not None:
+            n["lo"], n["hi"] = lo, hi
+        self.end_of_line(n)
+        return n
+
+    def parse_require(self):
+        """'require condition: "message"' (a rule the parameters keep, SPEC 4.5)."""
+        t = self.advance()
+        cond = self.parse_expr()
+        self.colon("require")
+        if self.tok.kind != "STR":
+            raise self.error('expected the message: require condition: "what is wrong"')
+        n = self.node("require", t, cond=cond, message=self.advance().value)
+        self.end_of_line(n)
+        return n
 
     def parse_handler(self):
         t = self.expect_kw("on")

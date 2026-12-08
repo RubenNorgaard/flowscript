@@ -459,6 +459,10 @@ class _Chart:
                 k, s = "timer", it["name"]
             elif t == "const":
                 k, s = "const", "%s = %s" % (it["name"], expr_to_str(it["value"]))
+            elif t == "param":
+                k, s = "param", "%s %s = %s" % (it["vtype"], it["name"], expr_to_str(it["value"]))
+            elif t == "require":
+                k, s = "require", expr_to_str(it["cond"])
             elif t == "var":
                 k, s = it.get("vtype") or "int", it["name"] + (" = " + expr_to_str(it["value"]) if it.get("value") else "")
             else:

@@ -1,0 +1,31 @@
+# parameters (SPEC 4.5): preset before the start, changes, rejections, reset, snapshots
+preset name "pre" gain 2
+extern report 1
+post level 30
+post level 200
+params high 80
+post level 60
+params low 15
+post level 90
+params high 300
+params high 250 low 20
+params low 60 high 40
+params low -1
+params gain 11.0
+params name ""
+params name "#x"
+params divisor 0
+params name "a fairly long name that fills more of a slot" since 2026-06-01T00:00:00Z
+post level 70
+tick 2000
+snapshot
+params gain -3 name "after"
+tick 1000
+dump
+restore
+dump
+reset
+post level 5
+keyframe
+params gain 0.5 gain 4.0
+tick 1000

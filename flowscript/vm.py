@@ -5,7 +5,7 @@ Behaviour is normative: the C VM (c/flowscript.c) must produce identical traces.
 
 import struct
 
-from .bytecode import Program, BY_CODE, OPERAND_SIZE, EV_BOOT, EV_ENTER, EV_EXIT, FAULTS
+from .bytecode import Program, BY_CODE, OPERAND_SIZE, EV_BOOT, EV_ENTER, EV_EXIT, EV_PARAMS, FAULTS
 from .intops import wrap, DivZero
 from . import values as V
 from .values import INT, FLOAT, STR, TIME, NONE_TYPE, Str, Time
@@ -19,6 +19,10 @@ LEAVING = -2             # timer owner while its state is being left (see dispat
 MAX_CHAIN = 256          # dispatches in a row without the VM becoming idle
 STR_SLOTS = V.STR_SLOTS  # run-time strings alive at once
 STR_LEN = V.STR_LEN      # bytes per run-time string
+# The check routine (SPEC 4.5) only computes: an instruction that would change the program or
+# reach the host (only in a corrupt image) faults with 5 there.  BUILTIN 11 is now().
+CHECK_FORBIDDEN = {0x11, 0x53, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68}
+BUILTIN_NOW = 11
 
 # step() results
 IDLE = "idle"            # nothing to do
@@ -32,6 +36,26 @@ class Fault(Exception):
     def __init__(self, code):
         super().__init__(FAULTS.get(code, "fault"))
         self.code = code
+
+
+class ParamError(ValueError):
+    """A parameter change was rejected (SPEC 4.5); nothing changed.
+
+    reason:  "busy" (a handler is running), "arg" (unknown parameter or wrong type),
+             "range", "rule", "fault" (the check routine faulted) or "mem" (no room for a str)
+    why:     arg: the change's position; range: the parameter; rule: the rule (0-based);
+             fault / mem: the fault code
+    param:   the parameter's name (arg with a known parameter, range), else None
+    rule:    the rule's number (0-based), else None
+    fault:   the fault code (fault, mem), else None
+    message: the rule's message or a description
+    """
+
+    def __init__(self, reason, why, message, param=None):
+        super().__init__(message)
+        self.reason, self.why, self.message, self.param = reason, why, message, param
+        self.rule = why if reason == "rule" else None
+        self.fault = why if reason in ("fault", "mem") else None
 
 
 class VM:
@@ -95,6 +119,10 @@ class VM:
             self.bound.append(self.externs.get(ext[0]))
         self.rec = None
         self.obs = None
+        self._roots = ()          # extra string roots while a parameter change is checked
+        self.started = False      # start() or restore() ran: a parameter change queues 'params'
+        self.ret_value = 0        # what the last routine returned at its base frame (check routine)
+        self.globals = list(prog.globals)
         self._reset()
         self.rec = R.Recorder(self, record) if record else None
         if observe:
@@ -112,12 +140,20 @@ class VM:
         if self.rec:
             self.rec.reset()
 
-    def _reset(self):
+    def _reset(self, keep_params=True):
         for i, t in enumerate(getattr(self, "timers", [])):
             if t[0] and self.on_timer:
                 self.on_timer(self, i, 0, 0, 0)
+        # the parameters (globals 0..n-1) are the host's configuration: they keep their values
+        n = len(self.prog.param_info) if keep_params else 0
+        params = self.globals[:n]
         self.globals = list(self.prog.globals)
         self.pool = [None] * self.str_slots   # run-time strings: slot -> bytes, None = free
+        for i, v in enumerate(params):
+            if isinstance(v, Str) and v.slot is not None:
+                self.pool[v.slot] = v.b       # a parameter's run-time string keeps its slot
+            self.globals[i] = v
+        self.started = False
         self.stack = []
         self.frames = []          # [return_pc, base]
         self.pc = 0
@@ -139,6 +175,7 @@ class VM:
     def start(self):
         """Queue boot and the entry into the initial state."""
         self.boot_pending = True
+        self.started = True
         if self.prog.states:
             self.pending = 0
         if self.rec:
@@ -245,13 +282,109 @@ class VM:
         return v
 
     def set_global(self, index, value):
-        """Debugger/host: set a global (converted to its current type)."""
+        """Debugger/host: set a global (converted to its current type).  Parameters are refused:
+        they change with set_params(), through their ranges and rules."""
+        if index < len(self.prog.param_info):
+            raise ValueError("'%s' is a parameter: change it with set_params()" % self.prog.param_info[index][0])
         old = self.globals[index]
         self.globals[index] = self.host_value(value, V.type_of(old))
         if self.obs:
             self.obs.changed(index, old, self.globals[index])
         if self.rec:
             self.rec.setg(index, self.globals[index])
+
+    # -- parameters (SPEC 4.5) ---------------------------------------------------------------
+    def param_index(self, name):
+        i = self.prog.param_index(name)
+        if i < 0:
+            raise KeyError("unknown parameter %r" % name)
+        return i
+
+    def set_params(self, changes):
+        """One parameter change: changes is a list of (parameter index or name, value).  All
+        are applied or none: raises ParamError (nothing changed).  Accepted: the values are
+        stored and, once started, the event 'params' is queued."""
+        if self.handler is not None:
+            raise ParamError("busy", 0, "a handler is running: change parameters between handlers")
+        prog = self.prog
+        n = len(prog.param_info)
+        old = self.globals[:n]
+        new = list(old)
+        idx = []
+        self._roots = new                      # the new strings stay alive while more are made
+        try:
+            for pos, (i, v) in enumerate(changes):
+                if isinstance(i, str):
+                    j = prog.param_index(i)
+                    if j < 0:
+                        raise ParamError("arg", pos, "unknown parameter %r" % i)
+                    i = j
+                if not 0 <= i < n:
+                    raise ParamError("arg", pos, "unknown parameter %r" % (i,))
+                t = V.type_of(prog.globals[i])
+                try:
+                    new[i] = self.host_value(v, t)
+                except V.ValueFault as f:
+                    if f.code == V.TYPE_MISMATCH:
+                        raise ParamError("arg", pos, "parameter '%s' is %s, not %r"
+                                         % (prog.param_info[i][0], V.TYPE_NAMES[t], v), prog.param_info[i][0])
+                    raise ParamError("mem", f.code, "no room for the text of '%s' (%s)"
+                                     % (prog.param_info[i][0], FAULTS[f.code]), prog.param_info[i][0])
+                idx.append(i)
+            for i in idx:
+                name, _h, lo, hi = prog.param_info[i]
+                if lo is not None and not V.in_range(new[i], lo, hi):
+                    raise ParamError("range", i, "%s = %s is outside its range %s..%s"
+                                     % (name, V.show(new[i]), V.show(lo), V.show(hi)), name)
+            self._roots = old                  # rejected, the old values come back
+            self.globals[:n] = new
+            r = self.run_check()
+            if r > 0:
+                self.globals[:n] = old
+                raise ParamError("rule", r - 1, prog.rules[r - 1])
+            if r < 0:
+                self.globals[:n] = old
+                raise ParamError("fault", -r, "checking the rules faulted: %s" % FAULTS.get(-r, -r))
+        finally:
+            self._roots = ()
+        if self.obs:
+            for i in range(n):
+                self.obs.changed(i, old[i], new[i])
+            self.obs.flush()
+        if self.rec:
+            self.rec.params([(i, new[i]) for i in idx])
+        if self.started:
+            self._post(EV_PARAMS, ())
+
+    def run_check(self):
+        """Run the check routine on the parameters' current values: 0 if every rule holds,
+        k > 0 if rule k (1-based) is broken, -fault if it faulted.  Changes nothing else."""
+        if self.prog.check is None:
+            return 0
+        saved = (self.handler, self.stack, self.frames, self.pc, self.steps, self.cur_pc, self.in_exit, self.obs)
+        self.handler = (None, -1, 0, 0, self.prog.check)
+        self.stack, self.frames, self.pc, self.steps, self.obs = [], [[-1, 0]], self.prog.check, 0, None
+        self.ret_value = 0
+        code = self.code
+        try:
+            while self.handler is not None:
+                pc = self.pc
+                if 0 <= pc < len(code) and (code[pc] in CHECK_FORBIDDEN or (
+                        code[pc] == 0x54 and pc + 1 < len(code) and code[pc + 1] == BUILTIN_NOW)):
+                    self.cur_pc = pc
+                    self.steps += 1
+                    raise Fault(4 if self.steps > self.budget else 5)
+                self.execute()
+            r = self.ret_value
+            if V.type_of(r) != INT:
+                r = -10
+            elif r < 0 or r > len(self.prog.rules):
+                r = -5                          # a corrupt routine: no such rule
+        except Fault as f:
+            r = -f.code
+        (self.handler, self.stack, self.frames, self.pc, self.steps, self.cur_pc, self.in_exit,
+         self.obs) = saved
+        return r
 
     # -- strings -------------------------------------------------------------------------
     def alloc(self, b):
@@ -270,7 +403,7 @@ class VM:
     def collect(self):
         """Mark and sweep: free every slot not referenced by a global, the stack or the queue."""
         live = set()
-        for v in self.globals + self.stack:
+        for v in self.globals + self.stack + list(self._roots):
             if isinstance(v, Str) and v.slot is not None:
                 live.add(v.slot)
         for _ev, args in self.queue:
@@ -683,6 +816,7 @@ class VM:
             ret_pc, base = self.frames.pop()
             del self.stack[base:]
             if not self.frames:
+                self.ret_value = v
                 self.finish()
                 return DONE
             self.pc = ret_pc
@@ -1092,6 +1226,7 @@ def _op_ret(vm, arg):
     ret_pc, base = vm.frames.pop()
     del st[base:]
     if not vm.frames:
+        vm.ret_value = v
         vm.finish()
         return DONE
     vm.pc = ret_pc
@@ -1102,6 +1237,7 @@ def _op_ret0(vm, arg):
     ret_pc, base = vm.frames.pop()
     del vm.stack[base:]
     if not vm.frames:
+        vm.ret_value = 0
         vm.finish()
         return DONE
     vm.pc = ret_pc

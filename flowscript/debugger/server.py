@@ -476,9 +476,17 @@ def make_handler(session, lock):
             if route == "/api/vm/set_global":
                 idx = s.prog.global_names.index(body["name"])
                 t = V.type_of(s.vm.globals[idx])
+                from ..vm import ParamError
                 try:
                     v = V.parse_literal(t, str(body["value"]))
-                    s.vm.set_global(idx, v.b if isinstance(v, V.Str) else v)
+                    v = v.b if isinstance(v, V.Str) else v
+                    if idx < len(s.prog.param_info):    # a parameter: a change, through its range and rules
+                        s.vm.set_params([(idx, v)])
+                        s.add_log("post", "parameter %s = %s" % (body["name"], body["value"]))
+                    else:
+                        s.vm.set_global(idx, v)
+                except ParamError as e:
+                    s.add_log("fault", "%s: change rejected: %s" % (body["name"], e.message))
                 except (ValueError, V.ValueFault) as e:
                     s.add_log("fault", "%s: %r is not a %s value (%s)" % (body["name"], body["value"], V.TYPE_NAMES[t], e))
                 return {"snapshot": s.snapshot("edited")}

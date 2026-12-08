@@ -9,7 +9,7 @@ import struct
 
 from .lexer import FlowError
 from .parser import parse, COMPARE_OPS
-from .bytecode import Program, OPCODES, BUILTIN_EVENTS, EV_BOOT, EV_ENTER, EV_EXIT
+from .bytecode import Program, OPCODES, BUILTIN_EVENTS, EV_BOOT, EV_ENTER, EV_EXIT, EV_PARAMS
 from . import intops
 from . import values as V
 from .values import INT, FLOAT, STR, TIME, TYPE_NAMES, TYPE_CODES, NONE_TYPE
@@ -24,6 +24,8 @@ MAX_EVENT_ARGS = 8
 MAX_LOCALS = 32     # params + locals per routine; must stay well below the VM stack (64)
 MAX_PARAMS = 16
 MAX_RESULTS = 8   # values a function can return (the VMs accept up to 16)
+MAX_PROGRAM_PARAMS = 64   # 'param' declarations per program
+MAX_RULES = 32            # 'require' rules per program
 
 BIN_OPS = {
     "+": "ADD", "-": "SUB", "*": "MUL", "/": "DIV", "%": "MOD",
@@ -104,6 +106,7 @@ class Compiler:
         self.timers = {}    # name -> (index, event index)
         self.consts = {}    # name -> value (int, float, Str, Time)
         self.globals = {}   # name -> index (type: self.global_types[index])
+        self.params = {}    # parameter name -> global index (parameters are globals 0..n-1)
         self.global_types = []
         self.funcs = {}     # name -> (index, argc, node, param types, return type or None)
         self.states = {}    # name -> index
@@ -119,7 +122,7 @@ class Compiler:
 
     def define(self, name, kind, node):
         for table, what in ((self.externs, "extern"), (self.events, "event"),
-                            (self.timers, "timer"), (self.consts, "const"),
+                            (self.timers, "timer"), (self.consts, "const"), (self.params, "param"),
                             (self.globals, "var"), (self.funcs, "func"), (self.states, "state")):
             if name in table:
                 raise self.err("'%s' is already declared as %s" % (name, what), node)
@@ -211,9 +214,28 @@ class Compiler:
         p.version = int(self.ast.get("version") or 0)
         for i, n in enumerate(BUILTIN_EVENTS):
             p.events.append((n, 0, ()))
+        # parameters are globals 0..n-1 (SPEC 4.5): give them their slots before any variable
+        for item in self.ast["items"]:
+            if item["type"] == "param":
+                self.define(item["name"], "param", item)
+                if len(self.params) >= MAX_PROGRAM_PARAMS:
+                    raise self.err("a program has at most %d parameters" % MAX_PROGRAM_PARAMS, item)
+                self.params[item["name"]] = len(p.globals)
+                p.globals.append(None)          # the default: set below, in source order
+                self.global_types.append(self.type_code(item["vtype"], item))
+                p.global_names.append(item["name"])
+                p.param_info.append(None)
         for item in self.ast["items"]:
             t = item["type"]
             if t == "comment":
+                continue
+            if t == "param":
+                self.collect_param(item)
+                continue
+            if t == "require":
+                if len(p.rules) >= MAX_RULES:
+                    raise self.err("a program has at most %d rules" % MAX_RULES, item)
+                p.rules.append(item["message"])
                 continue
             if t == "extern":
                 self.define(item["name"], t, item)
@@ -288,6 +310,49 @@ class Compiler:
                 self.global_types.append(self.type_code(v.get("vtype") or "int", v))
                 p.global_names.append("%s.%s" % (item["name"], v["name"]))
 
+    def collect_param(self, item):
+        """A parameter's default and range: constants of its type (an int converts to a float)."""
+        idx = self.params[item["name"]]
+        t = self.global_types[idx]
+        what = "the default of parameter '%s'" % item["name"]
+        default = self.convert_const(self.param_const(item["value"], what), t, item["value"], what)
+        lo = hi = None
+        if item.get("lo") is not None:
+            if t == STR:
+                raise self.err("a str parameter has no range ('%s')" % item["name"], item)
+            lo = self.convert_const(self.param_const(item["lo"], "the range of '%s'" % item["name"]), t,
+                                    item["lo"], "the lower bound of '%s'" % item["name"])
+            hi = self.convert_const(self.param_const(item["hi"], "the range of '%s'" % item["name"]), t,
+                                    item["hi"], "the upper bound of '%s'" % item["name"])
+            if not V.binary("<=", lo, hi):
+                raise self.err("the range of '%s' is empty: %s..%s" % (item["name"], V.show(lo), V.show(hi)), item)
+            if not V.in_range(default, lo, hi):
+                raise self.err("the default of '%s' (%s) is outside its range %s..%s"
+                               % (item["name"], V.show(default), V.show(lo), V.show(hi)), item)
+        self.prog.globals[idx] = default
+        note = item.get("note")
+        self.prog.param_info[idx] = (item["name"], note or None, lo, hi)
+
+    def param_const(self, e, what):
+        v = self.try_fold(e)
+        if v is None:
+            names = [n for n in self.names_in(e) if n in self.params]
+            if names:
+                raise self.err("%s must be a constant: a parameter ('%s') is not" % (what, names[0]), e)
+            raise self.err("%s must be a constant expression" % what, e)
+        return v
+
+    @classmethod
+    def names_in(cls, e):
+        if not isinstance(e, dict):
+            return []
+        out = [e["name"]] if e.get("type") == "name" else []
+        for k in ("left", "right", "operand"):
+            out += cls.names_in(e.get(k))
+        for a in e.get("args") or []:
+            out += cls.names_in(a)
+        return out
+
     def result_types(self, f):
         """A function's results: None, one type code, or a tuple of codes ('-> float, int')."""
         if not f.get("returns"):
@@ -307,12 +372,16 @@ class Compiler:
         Functions see no variables at all: data comes in as parameters and goes out
         with 'return' (or 'raise_event'), so only event handlers change program state.
         """
+        if name in self.params:
+            return self.params[name]       # read-only: target_type refuses assignments
         own = self.state_vars.get(self.cur_state) or {}
         if name in own:
             if self.in_boot:
                 raise self.err("'on boot' runs before '%s' is entered, and entering resets its variables: "
                                "use '%s' in 'on enter' instead" % (self.cur_state, name), node)
             return own[name]
+        if name in self.globals and self.routine.kind == "rule":
+            raise self.err("a rule can use only parameters and constants, not the variable '%s'" % name, node)
         if name in self.globals and self.routine.kind == "func":
             raise self.err("functions cannot use global variables: pass '%s' in as a parameter, "
                            "or return a value and let the event handler store it" % name, node)
@@ -455,6 +524,7 @@ class Compiler:
                 if self.state_vars[item["name"]] and \
                         (item["name"], EV_ENTER) not in seen_handlers:
                     self.compile_reset_handler(item)
+        self.compile_rules()
         self.magic_number_warnings()
         self.dbg.warnings.sort(key=lambda w: w["line"])
         p = self.prog
@@ -465,7 +535,45 @@ class Compiler:
             del node["_nlocals"]
         p.code = bytes(self.code)
         p.lines = [(pc, self.dbg.pc_line.get(pc, 0), nid) for pc, nid in sorted(self.dbg.pc_node.items())]
+        self.check_defaults()
         return p
+
+    def compile_rules(self):
+        """The rules become one check routine: it returns 0 if every rule holds, else the
+        (1-based) number of the first broken one (SPEC 4.5)."""
+        rules = [i for i in self.ast["items"] if i["type"] == "require"]
+        if not rules:
+            return
+        start = self.begin_routine("rule", "check", [], [], rules[0])
+        for k, item in enumerate(rules, 1):
+            self.cur_stmt = self.cur_node = item
+            self.dbg.stmt_of[item["id"]] = item["id"]
+            self.dbg.node_lines[item["id"]] = item.get("line", 0)
+            self.dbg.stmt_starts[len(self.code)] = item["id"]
+            ok = Label()
+            self.cjump(item["cond"], ok, True)
+            self.push_const(k, item)
+            self.emit("RET", node=item)
+            self.place(ok)
+            self.finish_labels([ok])
+        self.emit("RET0", node=rules[-1])
+        self.end_routine(start, rules[0])
+        self.prog.check = start
+
+    def check_defaults(self):
+        """The defaults must keep every rule: run the check routine on them."""
+        if self.prog.check is None:
+            return
+        from .vm import VM
+        vm = VM(self.prog, {})
+        r = vm.run_check()
+        if r == 0:
+            return
+        rules = [i for i in self.ast["items"] if i["type"] == "require"]
+        if r > 0:
+            raise self.err("the defaults break this rule: %s" % rules[r - 1]["message"], rules[r - 1])
+        from .bytecode import FAULTS
+        raise self.err("checking the rules on the defaults faulted: %s" % FAULTS.get(-r, -r), rules[0])
 
     MAGIC_OK = (-1, 0, 1)    # idioms, not magic: n > 0, x == 1, i != -1
 
@@ -526,6 +634,8 @@ class Compiler:
         for st, nested in found:
             if st["name"] in (self.state_vars.get(self.cur_state) or {}):
                 raise self.err("local '%s' would hide the state variable of the same name" % st["name"], st)
+            if st["name"] in self.params:
+                raise self.err("local '%s' would hide the parameter of the same name" % st["name"], st)
             if st["name"] in self.globals or st["name"] in self.consts:
                 raise self.err("local '%s' would hide a global of the same name" % st["name"], st)
             t = self.type_code(st.get("vtype") or "int", st)
@@ -566,7 +676,7 @@ class Compiler:
     def compile_handler(self, h, state, seen):
         ev = h["event"]
         sname = state["name"] if state else None
-        if ev in ("enter", "exit"):
+        if ev in ("enter", "exit", "params"):
             evi, argc, eparams, etypes = BUILTIN_EVENTS.index(ev), 0, [], []
         elif ev == "boot":
             if self.states[sname] != 0:
@@ -591,6 +701,8 @@ class Compiler:
         for prm in params:
             if prm in (self.state_vars.get(sname) or {}):
                 raise self.err("parameter '%s' would hide the state variable of the same name" % prm, h)
+            if prm in self.params:
+                raise self.err("'%s' would hide the program parameter of the same name" % prm, h)
         if len(params) > argc:
             raise self.err("event '%s' has only %d parameter(s)" % (ev, argc), h)
         label = ("%s.on %s" % (sname, ev)) if sname else ("on " + ev)
@@ -671,6 +783,8 @@ class Compiler:
         r = self.routine
         if name in r.locals and r.visible(name):
             return r.types[r.locals.index(name)]
+        if name in self.params:
+            raise self.err("cannot assign to parameter '%s': parameters are set by the host" % name, s)
         gi = self.global_index(name, s)
         if gi is not None:
             return self.global_types[gi]
@@ -1005,6 +1119,12 @@ class Compiler:
         """-> (kind, index, param types, return type) for a call expression/statement."""
         name = e["name"]
         args = e.get("args") or []
+        if self.routine is not None and self.routine.kind == "rule":
+            if name in self.funcs or name in self.externs:
+                raise self.err("a rule can use only parameters, constants and built-in functions, not '%s()'"
+                               % name, e)
+            if name in V.IMPURE:
+                raise self.err("a rule cannot use %s(): it must give the same answer every time" % name, e)
         if name in self.funcs:
             idx, argc, _node, ptypes, ret = self.funcs[name]
             kind = "CALL"

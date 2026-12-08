@@ -16,46 +16,48 @@ from .values import BUILTINS, template_args
 DEFAULTS = {
     "FS_STACK_SIZE": 64, "FS_MAX_FRAMES": 16, "FS_QUEUE_SIZE": 16, "FS_MAX_EXTERNS": 64,
     "FS_MAX_GLOBALS": 256, "FS_MAX_TIMERS": 16, "FS_MAX_EVENT_ARGS": 8,
-    "FS_STR_SLOTS": 16, "FS_STR_LEN": 64,
+    "FS_STR_SLOTS": 16, "FS_STR_LEN": 64, "FS_MAX_PARAMS": 16,
 }
 SWITCHES = ("FS_NO_FLOAT", "FS_NO_TIME", "FS_NO_STR", "FS_NO_TEXT")   # c/flowscript.h switches
 # VM code + constants in bytes kept by a Cortex-M4 link (clang -Os, --gc-sections; the host
 # does not call fs_format/fs_parse_*), by the switches that are set.  Measured with
 # c/codesize.py.  Builds with floats also link soft-float and libm routines.  Monitor mode
 # (fs_set_observe_sink, SPEC 10.5) adds about 2.8 KB when the host uses it (codesize.py --observe).
+# Parameter changes (fs_set_params, fs_param_*, SPEC 4.5) add about 1.6 KB when the host
+# calls them (codesize.py --params).
 VM_CODE_BYTES = {
-    (): 19409,
-    ('FS_NO_FLOAT',): 16825,
-    ('FS_NO_TIME',): 16081,
-    ('FS_NO_STR',): 17089,
-    ('FS_NO_TEXT',): 16175,
-    ('FS_NO_RECORD',): 16977,
-    ('FS_NO_FLOAT', 'FS_NO_TIME'): 12459,
-    ('FS_NO_FLOAT', 'FS_NO_STR'): 15081,
-    ('FS_NO_FLOAT', 'FS_NO_TEXT'): 15277,
-    ('FS_NO_FLOAT', 'FS_NO_RECORD'): 14423,
-    ('FS_NO_TIME', 'FS_NO_STR'): 14125,
-    ('FS_NO_TIME', 'FS_NO_TEXT'): 14355,
-    ('FS_NO_TIME', 'FS_NO_RECORD'): 13645,
-    ('FS_NO_STR', 'FS_NO_TEXT'): 15051,
-    ('FS_NO_STR', 'FS_NO_RECORD'): 14739,
-    ('FS_NO_TEXT', 'FS_NO_RECORD'): 13735,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR'): 11277,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_TEXT'): 12459,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_RECORD'): 10231,
-    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_TEXT'): 13955,
-    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_RECORD'): 12773,
-    ('FS_NO_FLOAT', 'FS_NO_TEXT', 'FS_NO_RECORD'): 12879,
-    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT'): 13211,
-    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_RECORD'): 11829,
-    ('FS_NO_TIME', 'FS_NO_TEXT', 'FS_NO_RECORD'): 11927,
-    ('FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 12707,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT'): 11277,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_RECORD'): 9191,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_TEXT', 'FS_NO_RECORD'): 10231,
-    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 11643,
-    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 10915,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 9191,
+    (): 20956,
+    ('FS_NO_FLOAT',): 18212,
+    ('FS_NO_TIME',): 17466,
+    ('FS_NO_STR',): 18340,
+    ('FS_NO_TEXT',): 17724,
+    ('FS_NO_RECORD',): 17816,
+    ('FS_NO_FLOAT', 'FS_NO_TIME'): 13712,
+    ('FS_NO_FLOAT', 'FS_NO_STR'): 16392,
+    ('FS_NO_FLOAT', 'FS_NO_TEXT'): 16670,
+    ('FS_NO_FLOAT', 'FS_NO_RECORD'): 15402,
+    ('FS_NO_TIME', 'FS_NO_STR'): 15532,
+    ('FS_NO_TIME', 'FS_NO_TEXT'): 15746,
+    ('FS_NO_TIME', 'FS_NO_RECORD'): 14626,
+    ('FS_NO_STR', 'FS_NO_TEXT'): 16312,
+    ('FS_NO_STR', 'FS_NO_RECORD'): 15440,
+    ('FS_NO_TEXT', 'FS_NO_RECORD'): 14594,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR'): 12492,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_TEXT'): 13712,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_RECORD'): 11016,
+    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_TEXT'): 15266,
+    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_RECORD'): 13694,
+    ('FS_NO_FLOAT', 'FS_NO_TEXT', 'FS_NO_RECORD'): 13854,
+    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT'): 14618,
+    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_RECORD'): 12532,
+    ('FS_NO_TIME', 'FS_NO_TEXT', 'FS_NO_RECORD'): 12890,
+    ('FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 13402,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT'): 12492,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_RECORD'): 9894,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_TEXT', 'FS_NO_RECORD'): 11016,
+    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 12564,
+    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 11618,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 9894,
 }
 
 
@@ -118,7 +120,7 @@ def fs_vm_size(cfg, ptr=4):
     qentry, qalign = queue_entry_layout(cfg)
     timer, talign = _layout([u8, u8, (2, 2), i32, (8, 8)])
     strslot, salign = _layout([u16, u8, u8, (cfg["FS_STR_LEN"] + 1, 1)])
-    fields = [P, P] + [P] * 9 + [i32, i32] + [u16] * 10 + [u8]          # ..., code_size, image_hash
+    fields = [P, P] + [P] * 11 + [i32, i32] + [u16] * 13 + [u8]         # ..., code_size, image_hash
     fields += [(ptr * cfg["FS_MAX_EXTERNS"], ptr), P, P, P, P]      # bound, on_emit/fault/timer/log
     fields += [] if cfg.get("FS_NO_RECORD") else [P, P, P]           # on_record, on_observe, obs_ops
     fields += [] if cfg.get("FS_NO_TIME") else [P]               # clock
@@ -126,6 +128,8 @@ def fs_vm_size(cfg, ptr=4):
     fields += [(csize * cfg["FS_MAX_GLOBALS"], calign), (csize * cfg["FS_STACK_SIZE"], calign), i32,
                (8 * cfg["FS_MAX_FRAMES"], 4)]
     fields += [i32] * 7 + [u8, u8] + [i32] * 4                       # ..., chain
+    fields += [u8, u8, i32, (csize, calign), u8, u16,                  # started .. n_keep
+               (csize * cfg["FS_MAX_PARAMS"], calign), (cfg["FS_MAX_PARAMS"], 1)]   # keep, keep_t
     fields += [] if cfg.get("FS_NO_RECORD") else [i32]               # rec_steps
     fields += [(qentry * cfg["FS_QUEUE_SIZE"], qalign), i32, i32,
                (timer * cfg["FS_MAX_TIMERS"], talign),
@@ -162,6 +166,8 @@ def _routines(prog):
         evn = prog.events[ev][0]
         name = ("on %s" % evn) if st is None else ("%s: on %s" % (prog.states[st], evn))
         out.append(("handler", name, argc, nlocals, off))
+    if getattr(prog, "check", None) is not None:      # the rules' check routine runs like a handler
+        out.append(("handler", "check (rules)", 0, 0, prog.check))
     out.sort(key=lambda r: r[4])
     res = []
     for i, r in enumerate(out):
@@ -172,7 +178,8 @@ def _routines(prog):
 
 def _func_results(prog):
     """Values each function leaves on its caller's stack: n for RETN n, else 1 (RET0 pushes 0)."""
-    starts = sorted({f[3] for f in prog.funcs} | {h[4] for h in prog.handlers} | {len(prog.code)})
+    starts = sorted({f[3] for f in prog.funcs} | {h[4] for h in prog.handlers} | {len(prog.code)}
+                    | ({prog.check} if prog.check is not None else set()))
     out = []
     for f in prog.funcs:
         end = next((x for x in starts if x > f[3]), len(prog.code))
@@ -317,13 +324,18 @@ def size_report(prog, debug=False, image=None):
     full = Program.from_bytes(image)          # string table as it is really written
     strings = full.strings
 
-    sections = [("header", 32, "magic, version, counts")]
+    sections = [("header", 40, "magic, version, counts, check routine")]
     sections.append(("strings", sum(_sbytes(s) for s in strings),
                      "%d strings (2-byte length + text + NUL each)" % len(strings)))
     sections.append(("globals", 9 * len(prog.globals), "%d initial values x 9 (type + 8 bytes)" % len(prog.globals)))
+    if prog.param_info:
+        sections.append(("params", 24 * len(prog.param_info),
+                         "%d x 24 (name, help, flags, range)" % len(prog.param_info)))
+    if prog.rules:
+        sections.append(("rules", 2 * len(prog.rules), "%d x 2 (message)" % len(prog.rules)))
     sections.append(("externs", 8 * len(prog.externs), "%d x 8 (name, argc, return and parameter types)" % len(prog.externs)))
     sections.append(("events", 6 * len(prog.events),
-                     "%d x 6 (incl. built-in boot/enter/exit)" % len(prog.events)))
+                     "%d x 6 (incl. built-in boot/enter/exit/params)" % len(prog.events)))
     sections.append(("states", 2 * len(prog.states), "%d x 2" % len(prog.states)))
     sections.append(("timers", 2 * len(prog.timers), "%d x 2" % len(prog.timers)))
     sections.append(("funcs", 6 * len(prog.funcs), "%d x 6" % len(prog.funcs)))
@@ -344,6 +356,12 @@ def size_report(prog, debug=False, image=None):
         roles[idx[n]].append("extern")
     for i, (n, *_rest) in enumerate(prog.events):
         roles[idx[n]].append("built-in event" if i < len(BUILTIN_EVENTS) else "event")
+    for n, h, _lo, _hi in full.param_info:
+        roles[idx[n]].append("parameter")
+        if h is not None:
+            roles[idx[h]].append("parameter help")
+    for m in prog.rules:
+        roles[idx[m]].append("rule message")
     for n in prog.states:
         roles[idx[n]].append("state")
     for f in prog.funcs:
@@ -390,6 +408,7 @@ def size_report(prog, debug=False, image=None):
     minimum["FS_MAX_GLOBALS"] = max(1, len(prog.globals))
     minimum["FS_MAX_EXTERNS"] = max(1, len(prog.externs))
     minimum["FS_MAX_TIMERS"] = max(1, len(prog.timers))
+    minimum["FS_MAX_PARAMS"] = max(1, len(prog.param_info))
     minimum["FS_MAX_EVENT_ARGS"] = max([1] + [e[1] for e in prog.events])
     # feature switches: leave out what the program never uses
     need = features(prog)
@@ -405,7 +424,7 @@ def size_report(prog, debug=False, image=None):
         minimum["FS_STR_SLOTS"] = minimum["FS_STR_LEN"] = 1
         why["FS_STR_SLOTS"] = why["FS_STR_LEN"] = "left out with FS_NO_STR"
     for k in ("FS_STACK_SIZE", "FS_MAX_FRAMES", "FS_MAX_GLOBALS", "FS_MAX_EXTERNS",
-              "FS_MAX_TIMERS", "FS_MAX_EVENT_ARGS", "FS_STR_SLOTS", "FS_STR_LEN"):
+              "FS_MAX_TIMERS", "FS_MAX_EVENT_ARGS", "FS_STR_SLOTS", "FS_STR_LEN", "FS_MAX_PARAMS"):
         if not (unbounded and k in ("FS_STACK_SIZE", "FS_MAX_FRAMES")):
             shown[k] = minimum[k]
     if minimum.get("FS_NO_STR"):              # no slots at all: their sizes do not matter
@@ -415,8 +434,8 @@ def size_report(prog, debug=False, image=None):
     ram = {
         "rows": [{"macro": k, "default": DEFAULTS[k], "minimum": shown[k], "why": why.get(k, "")}
                  for k in ("FS_STACK_SIZE", "FS_MAX_FRAMES", "FS_MAX_GLOBALS", "FS_MAX_EXTERNS",
-                           "FS_MAX_TIMERS", "FS_MAX_EVENT_ARGS", "FS_STR_SLOTS", "FS_STR_LEN",
-                           "FS_QUEUE_SIZE")],
+                           "FS_MAX_TIMERS", "FS_MAX_EVENT_ARGS", "FS_MAX_PARAMS", "FS_STR_SLOTS",
+                           "FS_STR_LEN", "FS_QUEUE_SIZE")],
         "default_bytes": fs_vm_size(DEFAULTS),
         "minimum_bytes": fs_vm_size(minimum),
         "queue_entry_bytes": queue_entry_layout(minimum)[0],

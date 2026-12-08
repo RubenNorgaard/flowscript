@@ -20,7 +20,7 @@ static char stub_text[FS_MAX_EXTERNS][256];
 static int stub_set[FS_MAX_EXTERNS];
 static int64_t clock_ms;
 static int last_state = -1;
-static int prepass;            /* first pass over the scenario: only look for host_timers */
+static int prepass;            /* 1: first pass, only host_timers; 2: only preset (before fs_start) */
 static FILE *rec_file;         /* -r FILE: the recording */
 static FILE *obs_file;         /* -o FILE: the observation stream (monitor mode) */
 static uint8_t snap[16384];    /* the last snapshot (scenario: snapshot / restore) */
@@ -267,7 +267,7 @@ static void run(void)
 {
     for (;;) {
         int r = fs_step(&vm);
-        if (fs_state(&vm) != last_state) {
+        if (fs_state(&vm) != last_state && fs_state(&vm) >= 0) {    /* (none: after a reset) */
             last_state = fs_state(&vm);
             printf("state %s\n", fs_state_name(&vm, last_state));
         }
@@ -437,6 +437,28 @@ static int split_words(char *line, char **w)
     return n;
 }
 
+/* "params NAME VALUE ..." / "preset ...": one parameter change; a rejection is traced */
+static void set_params(char **w, int n)
+{
+    static char bufs[MAX_WORDS / 2][1024];
+    int ids[MAX_WORDS / 2], k, m = 0, why = 0, rc;
+    fs_value vals[MAX_WORDS / 2];
+    for (k = 1; k + 1 < n; k += 2) {
+        int p = fs_param_id(&vm, w[k]);
+        if (p < 0)
+            die("unknown parameter", w[k]);
+        ids[m] = p;
+        vals[m] = parse_value(fs_param_type(&vm, p), w[k + 1], bufs[m], (int)sizeof(bufs[m]));
+        m++;
+    }
+    rc = fs_set_params(&vm, ids, vals, m, &why);
+    if (rc != FS_OK) {
+        const char *reason = rc == FS_ERR_BUSY ? "busy" : rc == FS_ERR_ARG ? "arg" : rc == FS_ERR_RANGE ? "range"
+                           : rc == FS_ERR_RULE ? "rule" : rc == FS_ERR_FAULT ? "fault" : "mem";
+        printf("params rejected %s %d\n", reason, why);
+    }
+}
+
 static void exec_line(char *line)
 {
     char *w[MAX_WORDS];
@@ -445,12 +467,21 @@ static void exec_line(char *line)
     if (n == 0)
         return;
     if (prepass) {
-        if (strcmp(w[0], "host_timers") == 0)
+        if (prepass == 1 && strcmp(w[0], "host_timers") == 0)
             host_timers = 1;
+        if (prepass == 2 && strcmp(w[0], "preset") == 0)
+            set_params(w, n);
         return;
     }
-    if (strcmp(w[0], "host_timers") == 0) {
-        /* handled in the first pass */
+    if (strcmp(w[0], "host_timers") == 0 || strcmp(w[0], "preset") == 0) {
+        /* handled before the start */
+    } else if (strcmp(w[0], "params") == 0) {
+        set_params(w, n);
+        run();
+    } else if (strcmp(w[0], "reset") == 0) {
+        fs_reset(&vm);      /* a state line only when the state differs (as a replay shows it) */
+        fs_start(&vm);
+        run();
     } else if (strcmp(w[0], "fire") == 0) {
         int t;
         if (n < 2)
@@ -596,6 +627,16 @@ int main(int argc, char **argv)
         fs_set_record_sink(&vm, on_record);
     if (obs_file)
         fs_set_observe_sink(&vm, on_observe);
+    if (sc) {
+        char *copy = malloc(slen + 1);
+        if (!copy)
+            die("out of memory", NULL);
+        memcpy(copy, sc, slen + 1);
+        prepass = 2;
+        exec_scenario(copy, slen);
+        prepass = 0;
+        free(copy);
+    }
 
     fs_start(&vm);
     run();

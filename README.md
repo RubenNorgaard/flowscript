@@ -18,7 +18,7 @@ model, so you can edit either one.
  └──────────────────────────────────┘       └──────────────────────────────┘
                  │ compile
                  ▼
- bytecode (.fsb) ──▶  C VM (firmware)   flowscript.c, no malloc, ~17 KB Thumb-2
+ bytecode (.fsb) ──▶  C VM (firmware)   flowscript.c, no malloc, ~20 KB Thumb-2
                  └─▶  Python VM          reference implementation + debugger
 ```
 
@@ -32,6 +32,7 @@ python3 -m flowscript run examples/gps_tracker.fs examples/gps_tracker.scenario
 python3 -m flowscript fmt examples/gps_tracker.fs       # canonical formatting
 python3 -m flowscript mermaid examples/gps_tracker.fs   # Mermaid flowchart export
 python3 -m flowscript size examples/gps_tracker.fs      # where the bytes go + RAM needed
+python3 -m flowscript params examples/gps_tracker.fs    # the settings a script takes
 python3 -m flowscript ast examples/gps_tracker.fs       # the visual model as JSON
 cat /dev/ttyACM0 | python3 -m flowscript view app.fs > run.log   # follow a device live (+ save)
 
@@ -58,8 +59,8 @@ for w in program.warnings:                     # compiles, but probably not as i
 
 machine = flowscript.Machine(
     program,                                   # or bytecode: flowscript.load(path_or_bytes)
-    externs={"param": settings.__getitem__,    # one Python callable per `extern`
-             "diag": diagnostics.__setitem__},
+    externs={"diag": diagnostics.__setitem__}, # one Python callable per `extern`
+    params={"stop_pct": 2.5},                  # the script's `param` settings (default: theirs)
     clock=time.time,                           # what now() returns (seconds, or a datetime)
     on_event=lambda name, args: ...,           # every raise_event
     on_log=lambda level, message, template, values: log.log(LEVELS[level], message),
@@ -75,6 +76,39 @@ machine["aggression"], machine.globals         # variables by name
 
 data = program.to_bytes()                      # the .fsb image the C VM runs; program.save(path)
 ```
+
+### Parameters
+
+A script declares the settings it can be configured with, with their types, defaults,
+ranges, help and the rules they must keep. One image then runs with any configuration:
+
+```flowscript
+# a daily loss of this much of the capital stops the trading (%)
+param float stop_pct = 2.0 in 0.0..100.0
+param int calm_for = 60s in 1s..1h      # calm this long before quoting
+param str venue = "lead"
+
+require stop_pct > 0 or venue == "paper": "a live venue needs a stop"
+```
+
+The script reads them by name, like constants (functions too, and in log messages:
+`{stop_pct}`), and cannot assign them. The host reads `program.params`
+(`Param(name, type, default, lo, hi, help)`) and `program.rules`, for a settings form or a
+`--help`, and changes them in one go:
+
+```python
+try:
+    machine.set_params(stop_pct=3.0, venue="lead2")   # all or nothing
+except flowscript.ParamError as e:
+    print("rejected:", e.message)               # a value out of range, a broken rule, a wrong type
+machine.run()                                   # once started, a change queues the event `params`
+```
+
+A state that cares handles `on params:`; the values are already in place. The compiler
+checks the defaults against every range and rule, so they are always a valid
+configuration. Parameters are part of snapshots and recordings, and `reset()` keeps them.
+On the command line: `flowscript params FILE` lists them and
+`flowscript run FILE --param stop_pct=3` sets them.
 
 Values cross the boundary as plain Python: `int`, `float`, `str` and timezone-aware
 `datetime` for FlowScript's `time`. The Python VM is the reference implementation: a
@@ -190,6 +224,8 @@ extern send_position(int reason, str note)   # no '-> type': returns nothing
 event ignition(int active)      # events the host raises (up to 8 typed args)
 timer report                    # VM-managed timer; also an event called "report"
 const LIMIT = 90                # compile-time constant (any type)
+param int max_reports = 100 in 1..1000   # a setting the host gives (read-only, typed, checked)
+require max_reports >= 10: "keep at least 10 reports"   # a rule the settings keep
 int reports = 0                 # global variables: int, float, str, time
 time since = time(2026, 1, 1)
 
@@ -217,7 +253,7 @@ state driving:                  # only states handle events: a state lists all i
 
   on report:
     float kmh = gps_speed() * 1.0   # local variable; ints promote to float
-    if kmh > LIMIT and not reports > 100:
+    if kmh > LIMIT and not reports > max_reports:
       warning "speeding: {kmh} km/h, limit {LIMIT}"   # a log message: the host formats it
       reports, last_reason = notify(2, reports)   # several results, assigned in order
     elif kmh == 0 and now() - since > 10min:
@@ -225,6 +261,9 @@ state driving:                  # only states handle events: a state lists all i
     else:
       slow_reports = slow_reports + 1
       reports, last_reason = notify(1, reports)
+
+  on params:                    # the host changed the settings (they are already in place)
+    slow_reports = 0
 ```
 
 Blocks are defined by indentation, as in Python: a header line ends with `:` and its
@@ -235,6 +274,7 @@ Four types — `int` (int32), `float` (double), `str`, `time` (UTC, ms) — chec
 time, with int → float promotion and nothing else implicit; built-in conversions
 (`int() float() str() time()`), string (`len substr find`), time (`now date year … weekday`)
 and math functions (`abs min max floor ceil round sqrt exp log pow`). Statements:
+Settings come in as parameters (`param`, with `require` rules; see above).
 `if/elif/else`, `while`, `goto_state`, `raise_event`, `start/stop`, `return`, log messages
 (`warning "x is {x}"`: the host gets a template and the values, so they work in every build), functions
 (with several results: `a, b = f(x)`),
@@ -391,6 +431,25 @@ static void on_log(fs_vm *vm, int level, const char *tmpl, uint16_t len,
 fs_set_log_handler(&vm, on_log);
 ```
 
+Parameters are set by number (`fs_param_id`), all at once, while no handler runs; a
+rejection changes nothing and says why:
+
+```c
+int ids[2] = { fs_param_id(&vm, "stop_pct"), fs_param_id(&vm, "venue") }, why;
+fs_value v[2] = { fs_float(3.0), fs_cstr("lead2") };
+switch (fs_set_params(&vm, ids, v, 2, &why)) {
+case FS_OK:        fs_run(&vm, 100000); break;     /* 'on params' runs (after fs_start)   */
+case FS_ERR_RANGE: report("%s out of range", fs_param_name(&vm, why)); break;
+case FS_ERR_RULE:  report("%s", fs_rule_message(&vm, why)); break;
+default:           report("rejected (%d)", why); break;   /* wrong type, no room, ...     */
+}
+```
+
+`fs_param_count`, `fs_param_name`, `fs_param_type`, `fs_param_default`, `fs_param_range`
+and `fs_param_help` describe them (e.g. for a settings protocol); call `fs_set_params`
+before `fs_start` to configure the program before it boots. `FS_MAX_PARAMS` (default 16;
+the compiler allows 64) sizes the VM for them.
+
 Like every VM call, `fs_timer_expired` and `fs_run` must not interrupt a running
 `fs_run`, so call them from one task or the main loop, not directly from an ISR.
 A timer belongs to the state whose handler started it and stops automatically when
@@ -440,10 +499,10 @@ python3 c/codesize.py                     # VM code size for every switch combin
 cd c && make size                         # code size of the VM
 ```
 
-C VM footprint (default sizes): **about 17 KB** of code for Cortex-M4 (`-Os`, Thumb-2,
+C VM footprint (default sizes): **about 20 KB** of code for Cortex-M4 (`-Os`, Thumb-2,
 what a `--gc-sections` link keeps, measured with `c/codesize.py`; v1, ints only, was
 6.6 KB), plus the C library's double-precision routines (soft-float on a Cortex-M4) and
-`floor ceil sqrt exp log pow fmod`; no data/bss of its own; a `fs_vm` struct of 6,128
+`floor ceil sqrt exp log pow fmod`; no data/bss of its own; a `fs_vm` struct of 6,320
 bytes RAM on a 32-bit target with the default `FS_*` macros in `flowscript.h`. Most of
 that is headroom: see below. Build with `-ffp-contract=off` (fused multiply-add would
 change float results) and link `-lm`.
@@ -476,18 +535,19 @@ them should link with `-ffunction-sections -Wl,--gc-sections`, so they and, with
 
 | Switches | VM code (Cortex-M4 `-Os`) | with `FS_NO_RECORD` | RAM per stored value |
 |---|---|---|---|
-| none | 19.2 KB + soft-float and libm | 16.6 KB | 9 bytes |
-| `FS_NO_STR` | 16.9 KB + soft-float and libm | 14.4 KB | 9 bytes |
-| `FS_NO_TEXT` | 16.0 KB + soft-float and libm | 13.4 KB | 9 bytes |
-| `FS_NO_STR FS_NO_TEXT` (e.g. `pct_pid`) | 14.9 KB + soft-float and libm | 12.4 KB | 9 bytes |
-| `FS_NO_TIME` | 16.1 KB + soft-float and libm | 13.5 KB | 9 bytes |
-| `FS_NO_FLOAT` | 16.5 KB | 14.2 KB | 9 bytes |
-| `FS_NO_FLOAT FS_NO_TIME` | 12.3 KB | 10.0 KB | 5 bytes |
-| `FS_NO_FLOAT FS_NO_TIME FS_NO_STR FS_NO_TEXT` (e.g. the GPS tracker) | 11.1 KB | **9.1 KB**, needing only `memcpy memset memcmp strlen` | 5 bytes |
+| none | 20.5 KB + soft-float and libm | 17.4 KB | 9 bytes |
+| `FS_NO_STR` | 17.9 KB + soft-float and libm | 15.1 KB | 9 bytes |
+| `FS_NO_TEXT` | 17.3 KB + soft-float and libm | 14.3 KB | 9 bytes |
+| `FS_NO_STR FS_NO_TEXT` (e.g. `pct_pid`) | 15.9 KB + soft-float and libm | 13.1 KB | 9 bytes |
+| `FS_NO_TIME` | 17.1 KB + soft-float and libm | 14.3 KB | 9 bytes |
+| `FS_NO_FLOAT` | 17.8 KB | 15.0 KB | 9 bytes |
+| `FS_NO_FLOAT FS_NO_TIME` | 13.4 KB | 10.8 KB | 5 bytes |
+| `FS_NO_FLOAT FS_NO_TIME FS_NO_STR FS_NO_TEXT` (e.g. the GPS tracker) | 12.2 KB | **9.7 KB**, needing only `memcpy memset memcmp strlen` | 5 bytes |
 
 Monitor mode (`fs_set_observe_sink`, SPEC 10.5) adds about 2.8 KB to the recording
-builds, and only when the firmware calls it. `python3 c/codesize.py` prints all 32
-combinations (`--observe`: with monitor mode). Every combination compiles
+builds, and only when the firmware calls it; parameter changes (`fs_set_params` and the
+`fs_param_*` functions) about 1.6 KB, likewise. `python3 c/codesize.py` prints all 32
+combinations (`--observe`: with monitor mode, `--params`: with parameter changes). Every combination compiles
 warning-free (`make switches`), and the conformance test runs each program on four
 reduced builds, checking identical traces where the program is allowed and a refusal
 where it is not.
@@ -503,13 +563,13 @@ debugger's bytecode pane) shows the three budgets separately:
 * **RAM** (`sizeof(fs_vm)`): computed for the defaults and for the smallest `FS_*`
   settings this program runs with. Stack and call depth come from a worst-case analysis of
   the bytecode; the report prints ready-to-use `-D` build flags, including the feature
-  switches. For the GPS example that is 400 bytes instead of 6,128: it uses no floats,
+  switches. For the GPS example that is 440 bytes instead of 6,320: it uses no floats,
   times or run-time strings, so those switches apply, a stored value is 5 bytes and
   there are no string slots. These settings are also load-time limits, so size them
   for the largest program you plan to download. Recursion has no static bound and keeps
   the defaults.
 * **C VM code**: independent of the program, but set by the feature switches: about
-  19.0 KB with everything, 9.0 KB with the smallest set without recording (see the table above).
+  20.5 KB with everything, 9.7 KB with the smallest set without recording (see the table above).
 
 It also lists concrete savings: unused externs, functions, events, timers and globals,
 globals that could be constants, the cost of names, and the debug section (`-g`).

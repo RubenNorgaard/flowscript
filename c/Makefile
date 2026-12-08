@@ -59,14 +59,15 @@ test_api: test_api.c flowscript.c flowscript.h
 
 test: fsrun fsrun-asan test_api switches $(VARIANTS)
 	cd .. && $(PYTHON) -m flowscript compile tests/api/api.fs -o c/test_api.fsb > /dev/null
-	./test_api test_api.fsb
+	cd .. && $(PYTHON) -m flowscript compile tests/api/params.fs -o c/test_params.fsb > /dev/null
+	./test_api test_api.fsb test_params.fsb
 	cd .. && $(PYTHON) tests/conformance.py
 
 fuzz: fsrun-asan
 	cd .. && $(PYTHON) tests/fuzz_c.py
 
 clean:
-	rm -f fsrun fsrun-asan test_api test_api.fsb flowscript.o $(VARIANTS)
+	rm -f fsrun fsrun-asan test_api test_api.fsb test_params.fsb flowscript.o $(VARIANTS)
 	rm -rf *.dSYM
 
 .PHONY: all asan size test fuzz clean switches

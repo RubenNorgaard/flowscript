@@ -28,11 +28,11 @@ enum {
 
 /* recording frame tags and snapshot string kinds (flowscript/record.py) */
 enum { TAG_START = 1, TAG_KEYFRAME, TAG_POST, TAG_POSTFAIL, TAG_TICK, TAG_EXPIRED, TAG_STEPS,
-       TAG_RESULT, TAG_XFAULT, TAG_CLOCK, TAG_RESET };
+       TAG_RESULT, TAG_XFAULT, TAG_CLOCK, TAG_RESET, TAG_SETG, TAG_PARAMS };
 enum { STR_EMPTY = 0, STR_IMAGE = 1, STR_RUNTIME = 2 };
 
 static uint32_t crc32_bytes(const uint8_t *p, size_t n);
-static void reset_vm(fs_vm *vm);
+static void reset_vm(fs_vm *vm, int keep_params);
 static void rec_simple(fs_vm *vm, int tag, int64_t num, int flush);
 #if FS_HAS_RECORD
 static void rec_keyframe(fs_vm *vm);
@@ -61,6 +61,8 @@ typedef struct {
 #define EV_BOOT  0
 #define EV_ENTER 1
 #define EV_EXIT  2
+#define EV_PARAMS 3
+#define BUILTIN_NOW 11          /* now(): not in the check routine */
 
 /* ---- byte access ------------------------------------------------------------- */
 static uint16_t rd16(const uint8_t *p)
@@ -703,12 +705,14 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
     vm->cur_pc = -1;
     vm->cur_extern = -1;
 
-    if (!img || len < 32)
+    if (!img || len < 6)
         return img ? FS_ERR_MAGIC : FS_ERR_ARG;
     if (memcmp(img, "FSB1", 4) != 0)
         return FS_ERR_MAGIC;
-    if (rd16(img + 4) != 4)
+    if (rd16(img + 4) != 5)
         return FS_ERR_VERSION;
+    if (len < 40)
+        return FS_ERR_TRUNCATED;
     flags = rd16(img + 6);
     if (((flags & 2u) && !FS_HAS_FLOAT) || ((flags & 4u) && !FS_HAS_TIME) ||
         ((flags & 8u) && !FS_HAS_STR) || ((flags & 16u) && !FS_HAS_TEXT))
@@ -724,14 +728,19 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
     vm->n_funcs = rd16(img + 24);
     vm->n_handlers = rd16(img + 26);
     vm->code_size = rd32(img + 28);
+    vm->n_params = rd16(img + 32);
+    vm->n_rules = rd16(img + 34);
+    vm->check = rd16(img + 36);
 
     if (vm->n_globals > FS_MAX_GLOBALS || vm->n_externs > FS_MAX_EXTERNS ||
-        vm->n_timers > FS_MAX_TIMERS)
+        vm->n_timers > FS_MAX_TIMERS || vm->n_params > FS_MAX_PARAMS)
         return FS_ERR_LIMIT;
+    if (vm->n_params > vm->n_globals)
+        return FS_ERR_INDEX;
     if (vm->prog_name != FS_NONE16 && vm->prog_name >= ns)
         return FS_ERR_INDEX;
 
-    off = 32;
+    off = 40;
     vm->strings = img + off;
     for (i = 0; i < ns; i++) {
         if (!(p = take(img, len, &off, 2)))
@@ -743,6 +752,10 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
             return FS_ERR_TRUNCATED;   /* missing NUL terminator */
     }
     if (!(vm->globals_init = take(img, len, &off, (size_t)vm->n_globals * 9)))
+        return FS_ERR_TRUNCATED;
+    if (!(vm->params_tab = take(img, len, &off, (size_t)vm->n_params * 24)))
+        return FS_ERR_TRUNCATED;
+    if (!(vm->rules_tab = take(img, len, &off, (size_t)vm->n_rules * 2)))
         return FS_ERR_TRUNCATED;
     if (!(vm->externs_tab = take(img, len, &off, (size_t)vm->n_externs * 8)))
         return FS_ERR_TRUNCATED;
@@ -779,6 +792,18 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
         if (g[0] == FS_STR && rd64(g + 1) >= ns)
             return FS_ERR_INDEX;
     }
+    for (i = 0; i < vm->n_params; i++) {
+        p = vm->params_tab + 24 * i;
+        if (rd16(p) >= ns || (rd16(p + 2) != FS_NONE16 && rd16(p + 2) >= ns))
+            return FS_ERR_INDEX;
+        if ((p[4] & 1u) && vm->globals_init[9 * i] == FS_STR)    /* a str has no range */
+            return FS_ERR_INDEX;
+    }
+    for (i = 0; i < vm->n_rules; i++)
+        if (rd16(vm->rules_tab + 2 * i) >= ns)
+            return FS_ERR_INDEX;
+    if (vm->check != FS_NONE16 && vm->check >= vm->code_size)
+        return FS_ERR_OFFSET;
     for (i = 0; i < vm->n_externs; i++) {
         if (rd16(vm->externs_tab + 8 * i) >= ns)
             return FS_ERR_INDEX;
@@ -804,7 +829,7 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
         if (rd16(vm->timers_tab + 2 * i) >= vm->n_events)
             return FS_ERR_INDEX;
     for (i = 0; i < vm->n_events; i++)       /* built-in and timer events take no arguments */
-        if (i < 3 && vm->events_tab[6 * i + 2] != 0)
+        if (i < 4 && vm->events_tab[6 * i + 2] != 0)
             return FS_ERR_INDEX;
     for (i = 0; i < vm->n_funcs; i++) {
         p = vm->funcs_tab + 6 * i;
@@ -827,7 +852,7 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
     vm->image_len = len;
     vm->loaded = 1;
     vm->image_hash = crc32_bytes(img, len);
-    reset_vm(vm);
+    reset_vm(vm, 0);
     return FS_OK;
 }
 
@@ -835,16 +860,18 @@ void fs_reset(fs_vm *vm)
 {
     if (!vm || !vm->loaded)
         return;
-    reset_vm(vm);
+    reset_vm(vm, 1);
     rec_simple(vm, TAG_RESET, 0, 1);
 }
 
-static void reset_vm(fs_vm *vm)
+/* keep_params: the parameters (globals 0..n_params-1) keep their values, and a
+ * run-time string of theirs keeps its slot (vm.py _reset) */
+static void reset_vm(fs_vm *vm, int keep_params)
 {
-    unsigned i;
+    unsigned i, first = keep_params ? vm->n_params : 0;
     if (!vm || !vm->loaded)
         return;
-    for (i = 0; i < vm->n_globals; i++) {
+    for (i = first; i < vm->n_globals; i++) {
         const uint8_t *g = vm->globals_init + 9 * i;
         uint64_t u = rd64(g + 1);
         switch (g[0]) {
@@ -859,8 +886,21 @@ static void reset_vm(fs_vm *vm)
         }
     }
 #if FS_HAS_STR
-    memset(vm->strs, 0, sizeof(vm->strs));
+    {
+        uint8_t keep[FS_STR_SLOTS];
+        memset(keep, 0, sizeof(keep));
+        for (i = 0; i < first; i++)
+            if (vm->gtypes[i] == FS_STR && vm->globals[i].s < 0 && vm->globals[i].s != EMPTY_STR &&
+                -1 - vm->globals[i].s < FS_STR_SLOTS)
+                keep[-1 - vm->globals[i].s] = 1;
+        for (i = 0; i < FS_STR_SLOTS; i++)
+            if (!keep[i])
+                memset(&vm->strs[i], 0, sizeof(vm->strs[i]));
+    }
 #endif
+    vm->started = 0;
+    vm->in_check = 0;
+    vm->n_keep = 0;
     vm->sp = 0;
     vm->nframes = 0;
     vm->pc = 0;
@@ -1143,6 +1183,8 @@ static void collect(fs_vm *vm)
         vm->strs[i].mark = 0;
     for (i = 0; i < vm->n_globals; i++)
         mark(vm, vm->gtypes[i], vm->globals[i]);
+    for (i = 0; i < vm->n_keep; i++)            /* a parameter change: the other values */
+        mark(vm, vm->keep_t[i], vm->keep[i]);
     for (i = 0; i < top; i++)
         mark(vm, vm->stypes[i], vm->stack[i]);
     for (i = 0; i < vm->q_count; i++) {
@@ -1433,8 +1475,9 @@ int fs_restore(fs_vm *vm, const uint8_t *d, size_t len)
     for (pass = 0; pass < 2; pass++) {
         off = 14;
         if (pass == 1) {
-            reset_vm(vm);
+            reset_vm(vm, 0);            /* the snapshot has the parameters' values too */
             vm->state = state;
+            vm->started = 1;
         }
         for (i = 0; i < vm->n_globals; i++) {
             int t;
@@ -1549,6 +1592,8 @@ typedef struct {
     int64_t num;                /* TICK/EXPIRED/STEPS/CLOCK */
     const fs_qentry *entry;     /* POST */
     fs_value value;             /* RESULT; XFAULT: the refused host value */
+    const int *params;          /* PARAMS: the parameters changed (their values are the globals') */
+    int n;
 } rec_frame;
 
 static void out_session(fs_out *o, const fs_vm *vm)
@@ -1563,6 +1608,8 @@ static void out_session(fs_out *o, const fs_vm *vm)
                 b |= 1u << k;
         out_byte(o, b);
     }
+    for (i = 0; i < vm->n_params; i++)          /* the parameters' values (SPEC 10.2) */
+        out_value(o, vm, vm->gtypes[i], gget(vm, (int)i));
 }
 
 static void out_payload(fs_out *o, const fs_vm *vm, const rec_frame *f)
@@ -1579,6 +1626,15 @@ static void out_payload(fs_out *o, const fs_vm *vm, const rec_frame *f)
         break;
     }
     case TAG_POSTFAIL: out_varint(o, (uint64_t)f->code); break;
+    case TAG_PARAMS: {
+        int i;
+        out_varint(o, (uint64_t)f->n);
+        for (i = 0; i < f->n; i++) {
+            out_varint(o, (uint64_t)f->params[i]);
+            out_value(o, vm, vm->gtypes[f->params[i]], gget(vm, f->params[i]));
+        }
+        break;
+    }
     case TAG_TICK: case TAG_CLOCK: out_zig(o, f->num); break;
     case TAG_EXPIRED: case TAG_STEPS: out_varint(o, (uint64_t)f->num); break;
     case TAG_RESULT:
@@ -1750,6 +1806,7 @@ void fs_start(fs_vm *vm)
     if (!vm || !vm->loaded)
         return;
     vm->boot_pending = 1;
+    vm->started = 1;
     if (vm->n_states)
         vm->pending = 0;
     rec_simple(vm, TAG_START, 0, 1);
@@ -2096,7 +2153,8 @@ static void finish(fs_vm *vm)
     vm->nframes = 0;
     vm->sp = 0;
     vm->in_exit = 0;
-    OBS(vm, flush, (vm));
+    if (!vm->in_check)
+        OBS(vm, flush, (vm));
 }
 
 /* ---- monitor mode: the observation stream (SPEC 10.5, flowscript/observe.py) ------------- */
@@ -2771,7 +2829,7 @@ next:
     }
     ran++;
 #if FS_HAS_RECORD
-    if (vm->on_record)
+    if (vm->on_record && !vm->in_check)         /* the check routine runs inside fs_set_params */
         vm->rec_steps++;
 #endif
     pc = vm->pc;
@@ -2788,6 +2846,11 @@ next:
     arg = len == 2 ? code[pc + 1] : len == 3 ? rd16(code + pc + 1) : 0;
     npc = pc + (int32_t)len;
     vm->pc = npc;
+    /* the check routine only computes: what would change the program or reach the host
+     * (only in a corrupt image) faults (vm.py CHECK_FORBIDDEN) */
+    if (vm->in_check && (op == OP_STOREG || op == OP_XCALL || (op >= OP_GOTO && op <= OP_LOGE) ||
+                         (op == OP_BUILTIN && arg == BUILTIN_NOW)))
+        FAULT(FS_FAULT_BAD_OPCODE);
 
     switch (op) {
     case OP_NOP:
@@ -2985,6 +3048,8 @@ next:
         if (vm->sp > fr->base)
             vm->sp = fr->base;
         if (vm->nframes == 0) {
+            vm->check_ret = value_cell(v);
+            vm->check_ret_t = v.type;
             finish(vm);
             goto done;
         }
@@ -3159,7 +3224,10 @@ done:
     return FS_DONE;
 
 faulted:
-    report_fault(vm, fault, (int)vm->cur_pc);
+    if (vm->in_check)
+        vm->check_fault = fault;               /* fs_set_params reports it as its result */
+    else
+        report_fault(vm, fault, (int)vm->cur_pc);
     finish(vm);
     /* pending is kept: only the initial entry queued by fs_start can be pending here */
     *count = ran;
@@ -3212,4 +3280,235 @@ int fs_run(fs_vm *vm, int max_steps)
         }
     }
     return n;
+}
+
+/* ---- parameters (SPEC 4.5, 7.2) ------------------------------------------------------------ */
+int fs_param_count(const fs_vm *vm) { return vm && vm->loaded ? vm->n_params : 0; }
+
+int fs_param_id(const fs_vm *vm, const char *name)
+{
+    unsigned i;
+    if (!vm || !vm->loaded || !name)
+        return -1;
+    for (i = 0; i < vm->n_params; i++)
+        if (name_eq(vm, rd16(vm->params_tab + 24 * i), name))
+            return (int)i;
+    return -1;
+}
+
+const char *fs_param_name(const fs_vm *vm, int p)
+{
+    if (!vm || !vm->loaded || p < 0 || p >= vm->n_params)
+        return NULL;
+    return fs_string(vm, rd16(vm->params_tab + 24 * p), NULL);
+}
+
+const char *fs_param_help(const fs_vm *vm, int p)
+{
+    uint16_t h;
+    if (!vm || !vm->loaded || p < 0 || p >= vm->n_params)
+        return NULL;
+    h = rd16(vm->params_tab + 24 * p + 2);
+    return h == FS_NONE16 ? NULL : fs_string(vm, h, NULL);
+}
+
+int fs_param_type(const fs_vm *vm, int p)
+{
+    if (!vm || !vm->loaded || p < 0 || p >= vm->n_params)
+        return -1;
+    return vm->globals_init[9 * p];
+}
+
+fs_value fs_param(const fs_vm *vm, int p)
+{
+    if (!vm || !vm->loaded || p < 0 || p >= vm->n_params)
+        return fs_int(0);
+    return gget(vm, p);
+}
+
+/* a value of type t from its 8 bytes in the image (a global's initial value, a range bound) */
+static fs_value image_value(int t, uint64_t u)
+{
+    switch (t) {
+#if FS_HAS_FLOAT
+    case FS_FLOAT: return fs_float(f64(u));
+#endif
+    case FS_STR:   return v_str((int32_t)u);
+#if FS_HAS_TIME
+    case FS_TIME:  return fs_time(s64(u));
+#endif
+    default:       return fs_int(s32((uint32_t)u));
+    }
+}
+
+fs_value fs_param_default(const fs_vm *vm, int p)
+{
+    if (!vm || !vm->loaded || p < 0 || p >= vm->n_params)
+        return fs_int(0);
+    return image_value(vm->globals_init[9 * p], rd64(vm->globals_init + 9 * p + 1));
+}
+
+int fs_param_range(const fs_vm *vm, int p, fs_value *lo, fs_value *hi)
+{
+    const uint8_t *e;
+    int t;
+    if (!vm || !vm->loaded || p < 0 || p >= vm->n_params)
+        return 0;
+    e = vm->params_tab + 24 * p;
+    if (!(e[4] & 1u))
+        return 0;
+    t = vm->globals_init[9 * p];
+    if (lo)
+        *lo = image_value(t, rd64(e + 8));
+    if (hi)
+        *hi = image_value(t, rd64(e + 16));
+    return 1;
+}
+
+int fs_rule_count(const fs_vm *vm) { return vm && vm->loaded ? vm->n_rules : 0; }
+
+const char *fs_rule_message(const fs_vm *vm, int r)
+{
+    if (!vm || !vm->loaded || r < 0 || r >= vm->n_rules)
+        return NULL;
+    return fs_string(vm, rd16(vm->rules_tab + 2 * r), NULL);
+}
+
+/* a <= b for two values of one type (int, float, time); a nan float is in no range */
+static int value_le(fs_value a, fs_value b)
+{
+    switch (a.type) {
+#if FS_HAS_FLOAT
+    case FS_FLOAT: return a.as.f <= b.as.f;
+#endif
+#if FS_HAS_TIME
+    case FS_TIME: return a.as.t <= b.as.t;
+#endif
+    default: return a.as.i <= b.as.i;
+    }
+}
+
+/* Run the check routine on the parameters' current values: 0 if every rule holds, k > 0 if
+ * rule k (1-based) is broken, -fault if it faulted.  Changes nothing else (vm.py run_check). */
+static int run_check(fs_vm *vm)
+{
+    int32_t pc = vm->pc, cur = vm->cur_pc, steps = vm->steps;
+    int n, r;
+    if (vm->check == FS_NONE16)
+        return 0;
+    vm->in_check = 1;
+    vm->check_fault = 0;
+    vm->check_ret = value_cell(fs_int(0));
+    vm->check_ret_t = FS_INT;
+    vm->handler = vm->n_handlers;       /* running; the guards in execute() keep it unused */
+    vm->sp = 0;
+    vm->frames[0].ret_pc = -1;
+    vm->frames[0].base = 0;
+    vm->nframes = 1;
+    vm->pc = vm->check;
+    vm->steps = 0;
+    while (vm->handler >= 0)
+        execute(vm, FS_BUDGET + 1, &n);
+    vm->in_check = 0;
+    vm->pc = pc;
+    vm->cur_pc = cur;
+    vm->steps = steps;
+    if (vm->check_fault)
+        return -vm->check_fault;
+    if (vm->check_ret_t != FS_INT)
+        return -FS_FAULT_TYPE;
+    r = vm->check_ret.i;
+    if (r < 0 || r > (int)vm->n_rules)
+        return -FS_FAULT_BAD_OPCODE;           /* a corrupt routine: no such rule */
+    return r;
+}
+
+int fs_set_params(fs_vm *vm, const int *params, const fs_value *values, int n, int *why)
+{
+    int k, err, r, dummy;
+    unsigned i;
+    if (!why)
+        why = &dummy;
+    *why = 0;
+    if (!vm || !vm->loaded || n < 0 || (n > 0 && (!params || !values)))
+        return FS_ERR_ARG;
+    if (vm->handler >= 0)
+        return FS_ERR_BUSY;
+    /* the old values are kept (roots) for a rejection; the new ones go into the globals */
+    for (i = 0; i < vm->n_params; i++) {
+        vm->keep[i] = vm->globals[i];
+        vm->keep_t[i] = vm->gtypes[i];
+    }
+    vm->n_keep = vm->n_params;
+    err = FS_OK;
+    for (k = 0; k < n && !err; k++) {
+        int p = params[k], f;
+        fs_value stored;
+        if (p < 0 || p >= vm->n_params) {
+            *why = k;
+            err = FS_ERR_ARG;
+            break;
+        }
+        f = host_value(vm, values[k], vm->globals_init[9 * p], &stored);
+        if (f == FS_FAULT_TYPE) {
+            *why = k;
+            err = FS_ERR_ARG;
+        } else if (f) {
+            *why = f;
+            err = FS_ERR_MEM;
+        } else {
+            gset(vm, p, stored);
+        }
+    }
+    for (k = 0; k < n && !err; k++) {
+        fs_value lo, hi, v = gget(vm, params[k]);
+        if (fs_param_range(vm, params[k], &lo, &hi) && !(value_le(lo, v) && value_le(v, hi))) {
+            *why = params[k];
+            err = FS_ERR_RANGE;
+        }
+    }
+    if (!err) {
+        r = run_check(vm);
+        if (r > 0) {
+            *why = r - 1;
+            err = FS_ERR_RULE;
+        } else if (r < 0) {
+            *why = -r;
+            err = FS_ERR_FAULT;
+        }
+    }
+    if (err) {
+        for (i = 0; i < vm->n_params; i++) {
+            vm->globals[i] = vm->keep[i];
+            vm->gtypes[i] = vm->keep_t[i];
+        }
+        vm->n_keep = 0;
+        return err;
+    }
+#if FS_HAS_RECORD
+    if (vm->obs_ops) {
+        for (i = 0; i < vm->n_params; i++) {
+            fs_value nv = gget(vm, (int)i);
+            vm->globals[i] = vm->keep[i];
+            vm->gtypes[i] = vm->keep_t[i];
+            OBS(vm, store, (vm, (int)i, nv));
+            gset(vm, (int)i, nv);
+        }
+        OBS(vm, flush, (vm));
+    }
+#endif
+    vm->n_keep = 0;
+#if FS_HAS_RECORD
+    if (vm->on_record) {
+        rec_frame f;
+        memset(&f, 0, sizeof(f));
+        f.tag = TAG_PARAMS;
+        f.params = params;
+        f.n = n;
+        rec_input(vm, &f);
+    }
+#endif
+    if (vm->started)
+        post_event(vm, EV_PARAMS, NULL, 0, 0);
+    return FS_OK;
 }

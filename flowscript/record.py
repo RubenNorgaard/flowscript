@@ -33,10 +33,10 @@ SNAPSHOT_VERSION = 1
 STR_EMPTY, STR_IMAGE, STR_RUNTIME = 0, 1, 2      # how a str global is stored in a snapshot
 
 # frame tags
-START, KEYFRAME, POST, POSTFAIL, TICK, EXPIRED, STEPS, RESULT, XFAULT, CLOCK, RESET, SETG = range(1, 13)
+START, KEYFRAME, POST, POSTFAIL, TICK, EXPIRED, STEPS, RESULT, XFAULT, CLOCK, RESET, SETG, PARAMS = range(1, 14)
 TAG_NAMES = {START: "start", KEYFRAME: "keyframe", POST: "post", POSTFAIL: "postfail", TICK: "tick",
              EXPIRED: "expired", STEPS: "steps", RESULT: "result", XFAULT: "xfault", CLOCK: "clock",
-             RESET: "reset", SETG: "setg"}
+             RESET: "reset", SETG: "setg", PARAMS: "params"}
 
 
 def image_hash(image):
@@ -232,13 +232,14 @@ def restore(vm, data):
         timers.append([bool(flags & 1), bool(flags & 2), period, remaining, None if owner < 0 else owner])
     if r.pos != len(data):
         raise ValueError("trailing bytes after the snapshot")
-    vm._reset()
+    vm._reset(keep_params=False)              # the snapshot has the parameters' values too
     for i, g in enumerate(gl):
         if isinstance(g, bytes):
             g = vm.alloc(g)                           # raises ValueFault 11/12 if it does not fit
         vm.globals[i] = g
     vm.state = None if state < 0 else state
     vm.timers = timers
+    vm.started = True
     if vm.on_timer:
         for i, t in enumerate(timers):
             if t[0]:
@@ -268,7 +269,9 @@ class Recorder:
         for i, fn in enumerate(vm.bound):
             if fn is not None:
                 bits[i // 8] |= 1 << (i % 8)
-        return struct.pack("<IB", vm.image_hash, 1 if vm.on_timer else 0) + bytes(bits)
+        # then the parameters' values (globals 0..n-1), by their types
+        prm = b"".join(enc_value(V.type_of(v), v) for v in vm.globals[:len(vm.prog.param_info)])
+        return struct.pack("<IB", vm.image_hash, 1 if vm.on_timer else 0) + bytes(bits) + prm
 
     def start(self):
         self.emit(START, self.session())
@@ -308,6 +311,11 @@ class Recorder:
 
     def setg(self, index, value):
         self.emit(SETG, varint(index) + enc_value(V.type_of(value), value))
+
+    def params(self, changes):
+        """An accepted parameter change: [(parameter, value)]."""
+        self.emit(PARAMS, varint(len(changes)) + b"".join(
+            varint(i) + enc_value(V.type_of(v), v) for i, v in changes))
 
 
 # ---- replay ---------------------------------------------------------------------------------
@@ -428,9 +436,12 @@ class Replay:
             for i in range(len(vm.bound)):
                 vm.bound[i] = self._stub(i) if bits[i // 8] >> (i % 8) & 1 else None
             vm.on_timer = (self._timer_cb or (lambda *a: None)) if flags & 1 else None
+            params = [dec_value(V.type_of(v), r) for v in self.prog.globals[:len(self.prog.param_info)]]
             self.results = []
             if tag == START:
                 vm._reset()
+                for i, v in enumerate(params):     # the values the host had set (accepted then)
+                    vm.globals[i] = vm.alloc(v) if isinstance(v, bytes) else v
                 vm.start()
             else:
                 restore(vm, payload[r.pos:])
@@ -475,6 +486,18 @@ class Replay:
             vm.timer_expired(r.varint())
         elif tag == RESET:
             vm.reset()
+        elif tag == PARAMS:
+            changes = []
+            for _ in range(r.varint()):
+                i = r.varint()
+                if i >= len(self.prog.param_info):
+                    raise ReplayError("bad parameter index in the recording")
+                changes.append((i, dec_value(V.type_of(self.prog.globals[i]), r)))
+            from .vm import ParamError
+            try:
+                vm.set_params(changes)
+            except ParamError as e:
+                raise ReplayError("the replay rejects a recorded parameter change: %s" % e.message)
         elif tag == SETG:
             i = r.varint()
             if i >= len(vm.globals):

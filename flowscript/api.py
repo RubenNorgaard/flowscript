@@ -8,8 +8,9 @@
 
     program = flowscript.load(data)               # bytes, a path or a binary file
 
-    machine = flowscript.Machine(program, externs={"param": params.get, ...}, clock=time.time)
+    machine = flowscript.Machine(program, externs={...}, params={"limit": 90}, clock=time.time)
     machine.start()                               # boot + enter the initial state
+    machine.set_params(limit=120)                 # flowscript.ParamError if rejected
     machine.send("tick")                          # post an event and run until idle
     machine.state, machine["aggression"]          # current state, a global
 
@@ -25,9 +26,9 @@ from .compiler import compile_ast
 from .lexer import FlowError
 from .parser import parse
 from . import values as V
-from .vm import VM
+from .vm import VM, ParamError
 
-__all__ = ["compile", "load", "Machine", "Replay", "CompileError", "Diagnostic", "Fault"]
+__all__ = ["compile", "load", "Machine", "Replay", "CompileError", "Diagnostic", "Fault", "ParamError"]
 
 _EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
 
@@ -153,12 +154,14 @@ class Machine:
               log statements, raised events, extern calls, faults), for a ``Monitor``.  A
               viewer needs no matching image, only the source for names.  ``record_keyframe()``
               also adds a full picture to it.
+    params:   {name: value} for the program's parameters, set before the start (ParamError if
+              the values are rejected: see set_params)
     limits:   VM limits (stack_size, queue_size, budget, str_slots, str_len, ...), defaulting
               to the C VM's defaults so a script that runs here also runs there.
     """
 
     def __init__(self, program, *, externs=None, clock=None, on_event=None, on_fault=None,
-                 on_timer=None, on_log=None, record=None, observe=None, **limits):
+                 on_timer=None, on_log=None, record=None, observe=None, params=None, **limits):
         if isinstance(program, (bytes, bytearray, memoryview)):
             program = load(program)
         self.program = program
@@ -184,6 +187,8 @@ class Machine:
                      on_emit=self._emit, on_fault=self._fault,
                      on_timer=self._timer if on_timer else None, clock=self._now,
                      on_log=self._log if on_log else None, record=record, observe=observe, **limits)
+        if params:
+            self.set_params(**params)
 
     # -- glue ---------------------------------------------------------------------------
     @staticmethod
@@ -289,6 +294,19 @@ class Machine:
     def record_flush(self):
         """Recording: hand over the steps counted so far (before sending a batch)."""
         self.vm.record_flush()
+
+    # -- parameters ---------------------------------------------------------------------------
+    @property
+    def params(self):
+        """{name: value} of the program's parameters (their current values)."""
+        return {p[0]: _to_py(self.vm.globals[i]) for i, p in enumerate(self.program.param_info)}
+
+    def set_params(self, **values):
+        """One parameter change: every value is applied, or none.  Raises ``ParamError``
+        (``.message``; ``.param`` or ``.rule``; ``.fault``) if the change is rejected: an
+        unknown parameter or a wrong type, a value outside its range, a broken rule.  Once
+        started, an accepted change queues the event ``params``; run() handles it."""
+        self.vm.set_params([(name, _to_vm(v)) for name, v in values.items()])
 
     # -- state ----------------------------------------------------------------------------
     @property

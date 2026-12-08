@@ -175,14 +175,14 @@ const Edit = (function () {
       st.vars.push(v);
       commit(v);
     } else if (action === "func") {
-      insertItem({ id: nid(), type: "func", line: 0, name: uniqueName("func"), params: [], ptypes: [], returns: null, body: [] }, (i) => ["extern", "event", "timer", "const", "var", "func"].includes(i.type));
+      insertItem({ id: nid(), type: "func", line: 0, name: uniqueName("func"), params: [], ptypes: [], returns: null, body: [] }, (i) => ["extern", "event", "timer", "const", "param", "require", "var", "func"].includes(i.type));
     } else if (action === "state") {
       // two or more states need a marked start state: keep the current first one as the start
       const sts = decls("state");
       if (sts.length && !sts.some((s) => s.initial)) sts[0].initial = true;
       insertItem({ id: nid(), type: "state", line: 0, name: uniqueName("state"), vars: [], handlers: [] }, () => true);
     } else if (action === "decl") {
-      const DECL = ["extern", "event", "timer", "const", "var"];
+      const DECL = ["param", "require", "extern", "event", "timer", "const", "var"];
       const mk = (type, extra) => () => {
         const it = Object.assign({ id: nid(), type, line: 0 }, extra);
         let k = lastIdx((i) => i.type === type);
@@ -195,6 +195,8 @@ const Edit = (function () {
         ["event", "host/script event", mk("event", { name: uniqueName("event"), params: [], ptypes: [] })],
         ["timer", "VM timer", mk("timer", { name: uniqueName("timer") })],
         ["const", "constant", mk("const", { name: uniqueName("CONST"), value: num(0) })],
+        ["param", "parameter (set by the host)", mk("param", { name: uniqueName("param"), vtype: "int", value: num(0) })],
+        ["require", "rule the parameters keep", mk("require", { cond: boolE(true), message: "what the rule asks for" })],
         ["var", "global variable", mk("var", { name: uniqueName("var"), vtype: "int", value: num(0) })],
       ]);
     }
@@ -248,7 +250,7 @@ const Edit = (function () {
         const st = index[n.id] && index[n.id].parent && index[n.id].parent.type === "state";
         const sts = decls("state"), owner = index[n.id] && index[n.id].parent;
         const initial = owner && owner === (sts.find((s) => s.initial) || sts[0]);
-        const evs = (st ? ["enter", "exit"] : []).concat(initial ? ["boot"] : [], events, timers);
+        const evs = (st ? ["enter", "exit", "params"] : []).concat(initial ? ["boot"] : [], events, timers);
         f.push(field("event", "event", n.event, "select", evs.includes(n.event) ? evs : [n.event].concat(evs)), field("parameter names (optional)", "params", (n.params || []).join(", ")));
         break;
       }
@@ -258,6 +260,8 @@ const Edit = (function () {
       case "event": title = "Event"; f.push(field("name", "name", n.name), field("parameters (e.g. int level, float x)", "params", typedStr(n))); break;
       case "timer": title = "Timer"; f.push(field("name", "name", n.name)); break;
       case "const": title = "Constant"; f.push(field("name", "name", n.name), field("value", "value", S(n.value))); break;
+      case "param": title = "Parameter (set by the host; the note is its help)"; f.push(field("type", "vtype", n.vtype || "int", "select", TYPES), field("name", "name", n.name), field("default (constant)", "value", S(n.value)), field("range (e.g. 0..100; empty = none)", "range", n.lo ? S(n.lo) + ".." + S(n.hi) : "")); break;
+      case "require": title = "Rule (require)"; f.push(field("condition over the parameters", "cond", S(n.cond)), field("message when it is broken", "message", n.message || "")); break;
       case "var": title = index[n.id] && index[n.id].key === "vars" ? "State variable (reset on entry)" : "Global variable"; f.push(field("type", "vtype", n.vtype || "int", "select", TYPES), field("name", "name", n.name), field("initial value (constant)", "value", n.value ? S(n.value) : "")); break;
       default:
         if (n.type === "binary" || n.type === "unary" || n.type === "num" || n.type === "name" || n.type === "callx" || n.type === "bool" || n.type === "str") {
@@ -266,7 +270,7 @@ const Edit = (function () {
           f.push(field("operand for AND / OR / XOR", "operand", "true"));
         }
     }
-    if (["assign", "massign", "log", "local", "call", "if", "while", "goto", "emit", "start", "stop", "return", "on", "func", "state", "extern", "event", "timer", "const", "var"].includes(n.type)) {
+    if (["assign", "massign", "log", "local", "call", "if", "while", "goto", "emit", "start", "stop", "return", "on", "func", "state", "extern", "event", "timer", "const", "param", "require", "var"].includes(n.type)) {
       f.push(field("annotation (note)", "note", n.note || "", "area"));
     }
     return { title, html: f.join("") };
@@ -449,6 +453,23 @@ const Edit = (function () {
       case "timer": n.name = checkName(val("name").trim()); break;
       case "const": n.name = checkName(val("name").trim()); n.value = (await exprs({ value: val("value") })).value; break;
       case "var": { n.vtype = val("vtype"); n.name = checkName(val("name").trim()); const v = val("value").trim(); n.value = v ? (await exprs({ value: v })).value : null; break; }
+      case "param": {
+        n.vtype = val("vtype");
+        n.name = checkName(val("name").trim());
+        const r = val("range").trim();
+        if (r && r.split("..").length !== 2) throw new Error("range: write it as LO..HI, e.g. 0..100");
+        const e = await exprs(r ? { value: val("value"), lo: r.split("..")[0], hi: r.split("..")[1] } : { value: val("value") });
+        n.value = e.value;
+        if (r) { n.lo = e.lo; n.hi = e.hi; } else { delete n.lo; delete n.hi; }
+        break;
+      }
+      case "require": {
+        const m = val("message").trim();
+        if (!m) throw new Error("message: say what the rule asks for");
+        n.cond = (await exprs({ cond: val("cond") })).cond;
+        n.message = m;
+        break;
+      }
       default:
         if (isExpr(n)) { const e = (await exprs({ expr: val("expr") })).expr; replaceExpr(n, e); return e; }
     }

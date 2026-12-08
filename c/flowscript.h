@@ -44,7 +44,7 @@
  * timer, ...) and the host calls fs_timer_expired() when one fires, so the CPU
  * only wakes up when something is due.
  *
- * Callbacks must not call fs_step()/fs_run()/fs_load()/fs_start() re-entrantly.
+ * Callbacks must not call fs_step()/fs_run()/fs_load()/fs_start()/fs_set_params() re-entrantly.
  * They may call fs_post()/fs_tick()/fs_timer_expired() and all read-only accessors.
  */
 #ifndef FLOWSCRIPT_H
@@ -82,6 +82,9 @@ extern "C" {
 #endif
 #ifndef FS_MAX_TIMERS
 #define FS_MAX_TIMERS 16
+#endif
+#ifndef FS_MAX_PARAMS
+#define FS_MAX_PARAMS 16        /* parameters (SPEC 4.5; the compiler allows 64); fs_load rejects images with more */
 #endif
 #ifndef FS_MAX_EVENT_ARGS
 #define FS_MAX_EVENT_ARGS 8
@@ -154,6 +157,9 @@ extern "C" {
 #define FS_ERR_FEATURE   (-12)  /* the image needs a feature this build left out (FS_NO_*) */
 #define FS_ERR_BUSY      (-13)  /* fs_snapshot/fs_record_keyframe: not idle (call after fs_run) */
 #define FS_ERR_IMAGE     (-14)  /* fs_restore: the snapshot belongs to another image */
+#define FS_ERR_RANGE     (-15)  /* fs_set_params: a value outside its parameter's range */
+#define FS_ERR_RULE      (-16)  /* fs_set_params: a rule (require) is broken             */
+#define FS_ERR_FAULT     (-17)  /* fs_set_params: the rules' check routine faulted       */
 
 /* ---- fs_step() results ----------------------------------------------------- */
 #define FS_IDLE       0         /* nothing to do                               */
@@ -313,6 +319,8 @@ struct fs_vm {
     size_t         image_len;
     const uint8_t *strings;     /* start of the string section */
     const uint8_t *globals_init;
+    const uint8_t *params_tab;  /* 24 bytes each */
+    const uint8_t *rules_tab;   /* 2 bytes each  */
     const uint8_t *externs_tab; /* 8 bytes each */
     const uint8_t *events_tab;  /* 6 bytes each */
     const uint8_t *states_tab;  /* 2 bytes each */
@@ -324,6 +332,8 @@ struct fs_vm {
     uint32_t image_hash;        /* CRC-32 of the image (snapshots, recordings) */
     uint16_t n_strings, n_globals, n_externs, n_events, n_states, n_timers,
              n_funcs, n_handlers;
+    uint16_t n_params, n_rules;
+    uint16_t check;             /* the rules' check routine: code offset, or FS_NONE16 */
     uint16_t prog_name;         /* string index or FS_NONE16 */
     uint16_t prog_version;
     uint8_t  loaded;
@@ -366,6 +376,14 @@ struct fs_vm {
     int      cur_extern;        /* extern being called, -1 = none           */
     uint32_t faults;            /* total number of faults reported          */
     int      chain;             /* dispatches since the VM was last idle    */
+    uint8_t  started;           /* fs_start/fs_restore ran: a parameter change queues 'params' */
+    uint8_t  in_check;          /* running the rules' check routine          */
+    int      check_fault;       /* the check routine's fault (0: none)        */
+    fs_cell  check_ret;         /* what it returned, its type in check_ret_t  */
+    uint8_t  check_ret_t;
+    uint16_t n_keep;            /* parameter change: the other values are roots */
+    fs_cell  keep[FS_MAX_PARAMS];
+    uint8_t  keep_t[FS_MAX_PARAMS];
 #if FS_HAS_RECORD
     uint32_t rec_steps;         /* recording: steps not handed over yet     */
 #endif
@@ -382,12 +400,39 @@ struct fs_vm {
 #endif
 };
 
+/* ---- parameters (SPEC 4.5, 7.2) ---------------------------------------------- */
+/* Parameters are numbered 0 .. fs_param_count()-1 in source order: parameter p is
+ * global p. */
+int  fs_param_count(const fs_vm *vm);
+int  fs_param_id(const fs_vm *vm, const char *name);     /* -1 if unknown           */
+const char *fs_param_name(const fs_vm *vm, int p);       /* NULL if unknown         */
+const char *fs_param_help(const fs_vm *vm, int p);       /* NULL: none or stripped  */
+int  fs_param_type(const fs_vm *vm, int p);              /* FS_INT.., -1            */
+fs_value fs_param(const fs_vm *vm, int p);               /* current value (int 0 if unknown) */
+fs_value fs_param_default(const fs_vm *vm, int p);
+int  fs_param_range(const fs_vm *vm, int p, fs_value *lo, fs_value *hi); /* 1: has one, else 0 */
+int  fs_rule_count(const fs_vm *vm);
+const char *fs_rule_message(const fs_vm *vm, int r);     /* NULL if unknown         */
+/* One change: n parameters by number with their values (an int is accepted for a float,
+ * fs_cstr() for a str), all applied or none.  Call it while no handler runs (between
+ * fs_run calls, or before fs_start).  Returns FS_OK (once started, the event 'params' is
+ * queued) or, with nothing changed and *why (if not NULL) saying more:
+ *   FS_ERR_BUSY   a handler is running
+ *   FS_ERR_ARG    unknown parameter or wrong type      *why = position in the arrays
+ *   FS_ERR_RANGE  a value outside its range            *why = the parameter
+ *   FS_ERR_RULE   a rule is broken                     *why = the rule (fs_rule_message)
+ *   FS_ERR_FAULT  the check routine faulted            *why = the fault code
+ *   FS_ERR_MEM    no string slot / text too long       *why = the fault code (11/12)
+ * A rejection reports no fault to on_fault. */
+int  fs_set_params(fs_vm *vm, const int *params, const fs_value *values, int n, int *why);
+
 /* ---- loading & binding ---------------------------------------------------- */
 /* Validate and load an image; resets all run-time state and bindings (the
  * callbacks set by fs_set_callbacks are kept).  Returns FS_OK or FS_ERR_*. */
 int  fs_load(fs_vm *vm, const uint8_t *image, size_t len);
 /* Reset run-time state (globals to initial values, queue, timers, state);
- * keeps image, bindings and callbacks.  Call fs_start() afterwards. */
+ * keeps image, bindings, callbacks and the parameters' values.  Call fs_start()
+ * afterwards. */
 void fs_reset(fs_vm *vm);
 /* Bind fn to every extern called `name`.  Returns the number of externs
  * bound (>= 1) or FS_ERR_NOTFOUND. */

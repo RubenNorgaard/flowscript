@@ -11,6 +11,9 @@
  *   fs_format / fs_parse_float / fs_parse_time, the clock
  * - snapshots: fs_snapshot busy / too small / round trip, fs_restore errors
  * - recording: frames arrive in pieces with end = 1 last, lengths are right
+ * - parameters (test_api api.fsb params.fsb, from tests/api/params.fs): the accessors,
+ *   fs_set_params and each way it rejects a change, reset keeping the values, the check
+ *   routine's guard against instructions that would change the program
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,6 +156,131 @@ static int global_index(fs_vm *vm, const char *name)
     return strcmp(name, "g") == 0 ? 0 : strcmp(name, "last") == 0 ? 1 : 2;
 }
 
+static fs_vm pvm;
+static int poke_result = 99;
+
+static fs_value x_poke(fs_vm *vm, const fs_value *args, int argc, void *user)
+{
+    int p = fs_param_id(vm, "lo"), why = 0;
+    fs_value v = fs_int(2);
+    (void)args; (void)argc; (void)user;
+    poke_result = fs_set_params(vm, &p, &v, 1, &why);     /* a handler is running */
+    return fs_int(0);
+}
+
+static void test_params(const char *path)
+{
+    static uint8_t img[65536], bad[65536];
+    FILE *f = fopen(path, "rb");
+    size_t len, cut;
+    int ids[2], why, lo, gain, tag, at, d, faults;
+    fs_value v[2], rlo, rhi;
+    uint16_t n;
+    if (!f) {
+        failures++;
+        printf("FAIL: cannot open %s\n", path);
+        return;
+    }
+    len = fread(img, 1, sizeof(img), f);
+    fclose(f);
+    for (cut = 0; cut < len; cut++) {
+        memcpy(bad, img, cut);
+        CHECK(fs_load(&pvm, bad, cut) != FS_OK);
+    }
+    fs_set_callbacks(&pvm, NULL, on_fault, NULL);
+    CHECK(fs_load(&pvm, img, len) == FS_OK);
+    fs_bind(&pvm, "poke", x_poke);
+    lo = fs_param_id(&pvm, "lo");
+    gain = fs_param_id(&pvm, "gain");
+    tag = fs_param_id(&pvm, "tag");
+    at = fs_param_id(&pvm, "at");
+    d = fs_param_id(&pvm, "d");
+
+    /* accessors */
+    CHECK(fs_param_count(&pvm) == 5 && fs_rule_count(&pvm) == 2);
+    CHECK(lo == 0 && gain == 1 && tag == 2 && at == 3 && d == 4 && fs_param_id(&pvm, "nope") == -1);
+    CHECK(strcmp(fs_param_name(&pvm, gain), "gain") == 0 && fs_param_name(&pvm, 5) == NULL);
+    CHECK(fs_param_help(&pvm, lo) && strcmp(fs_param_help(&pvm, lo), "the lowest level") == 0);
+    CHECK(fs_param_help(&pvm, gain) == NULL);
+    CHECK(fs_param_type(&pvm, lo) == FS_INT && fs_param_type(&pvm, gain) == FS_FLOAT &&
+          fs_param_type(&pvm, tag) == FS_STR && fs_param_type(&pvm, at) == FS_TIME && fs_param_type(&pvm, 9) == -1);
+    CHECK(fs_param_range(&pvm, lo, &rlo, &rhi) == 1 && rlo.as.i == 0 && rhi.as.i == 10);
+    CHECK(fs_param_range(&pvm, gain, &rlo, &rhi) == 0);
+    CHECK(fs_param_default(&pvm, gain).as.f == 0.5 && fs_param(&pvm, lo).as.i == 1);
+    CHECK(fs_param_default(&pvm, at).as.t == 1767225600000LL);
+    CHECK(strcmp(fs_str(&pvm, fs_param(&pvm, tag), &n), "t") == 0);
+    CHECK(strcmp(fs_rule_message(&pvm, 0), "lo must stay below 10") == 0 && fs_rule_message(&pvm, 2) == NULL);
+
+    /* before the start: accepted, nothing queued */
+    ids[0] = gain;
+    v[0] = fs_int(2);                                   /* an int for a float */
+    CHECK(fs_set_params(&pvm, ids, v, 1, &why) == FS_OK);
+    CHECK(fs_param(&pvm, gain).type == FS_FLOAT && fs_param(&pvm, gain).as.f == 2.0);
+    CHECK(pvm.q_count == 0);
+    fs_start(&pvm);
+    fs_run(&pvm, 100000);
+
+    /* a change queues 'params' */
+    ids[0] = lo;
+    v[0] = fs_int(5);
+    ids[1] = tag;
+    v[1] = fs_cstr("runtime text");
+    CHECK(fs_set_params(&pvm, ids, v, 2, NULL) == FS_OK);
+    CHECK(pvm.q_count == 1);
+    fs_run(&pvm, 100000);
+    CHECK(fs_global(&pvm, 5).as.i == 1);                /* changes */
+    CHECK(strcmp(fs_str(&pvm, fs_param(&pvm, tag), &n), "runtime text") == 0);
+
+    /* rejections change nothing and report no fault */
+    faults = n_faults;
+    ids[0] = lo;
+    v[0] = fs_int(11);
+    CHECK(fs_set_params(&pvm, ids, v, 1, &why) == FS_ERR_RANGE && why == lo);
+    v[0] = fs_int(10);
+    CHECK(fs_set_params(&pvm, ids, v, 1, &why) == FS_ERR_RULE && why == 0);
+    ids[0] = d;
+    v[0] = fs_int(0);
+    CHECK(fs_set_params(&pvm, ids, v, 1, &why) == FS_ERR_FAULT && why == FS_FAULT_DIV_ZERO);
+    ids[0] = lo;
+    v[0] = fs_int(3);
+    ids[1] = 7;
+    v[1] = fs_int(0);
+    CHECK(fs_set_params(&pvm, ids, v, 2, &why) == FS_ERR_ARG && why == 1);
+    ids[1] = tag;
+    v[1] = fs_int(1);                                   /* an int for a str */
+    CHECK(fs_set_params(&pvm, ids, v, 2, &why) == FS_ERR_ARG && why == 1);
+    v[1] = fs_cstr("a text that is much longer than the sixty-four bytes a string slot can hold!");
+    CHECK(fs_set_params(&pvm, ids, v, 2, &why) == FS_ERR_MEM && why == FS_FAULT_STR_LONG);
+    CHECK(fs_param(&pvm, lo).as.i == 5 && strcmp(fs_str(&pvm, fs_param(&pvm, tag), &n), "runtime text") == 0);
+    CHECK(n_faults == faults && pvm.q_count == 0);
+    CHECK(fs_set_params(NULL, ids, v, 1, &why) == FS_ERR_ARG);
+    CHECK(fs_set_params(&pvm, NULL, v, 1, &why) == FS_ERR_ARG);
+    CHECK(fs_set_params(&pvm, NULL, NULL, 0, &why) == FS_OK);   /* an empty change */
+    fs_run(&pvm, 100000);
+
+    /* busy: from inside a handler */
+    fs_post(&pvm, fs_event_id(&pvm, "go"), NULL, 0);
+    fs_run(&pvm, 100000);
+    CHECK(poke_result == FS_ERR_BUSY && fs_param(&pvm, lo).as.i == 5);
+
+    /* reset keeps the values (and the run-time string's slot) */
+    fs_reset(&pvm);
+    CHECK(fs_param(&pvm, lo).as.i == 5 && strcmp(fs_str(&pvm, fs_param(&pvm, tag), &n), "runtime text") == 0);
+    CHECK(fs_strings_in_use(&pvm) == 1 && fs_global(&pvm, 5).as.i == 0);
+
+    /* the check routine only computes: aimed at the handler (an extern call), it faults */
+    memcpy(bad, img, len);
+    bad[36] = 0;
+    bad[37] = 0;                                        /* check routine = code offset 0: 'on go' */
+    CHECK(fs_load(&pvm, bad, len) == FS_OK);
+    fs_bind(&pvm, "poke", x_poke);
+    ids[0] = lo;
+    v[0] = fs_int(2);
+    poke_result = 99;
+    CHECK(fs_set_params(&pvm, ids, v, 1, &why) == FS_ERR_FAULT && why == FS_FAULT_BAD_OPCODE);
+    CHECK(poke_result == 99 && fs_param(&pvm, lo).as.i == 1);
+}
+
 int main(int argc, char **argv)
 {
     static fs_vm vm;
@@ -164,8 +292,8 @@ int main(int argc, char **argv)
     a[0] = fs_int(11);
     a[1] = fs_int(22);
 
-    if (argc != 2 || !(f = fopen(argv[1], "rb"))) {
-        fprintf(stderr, "usage: test_api api.fsb\n");
+    if (argc < 2 || argc > 3 || !(f = fopen(argv[1], "rb"))) {
+        fprintf(stderr, "usage: test_api api.fsb [params.fsb]\n");
         return 2;
     }
     len = fread(img, 1, sizeof(img), f);
@@ -388,6 +516,9 @@ int main(int argc, char **argv)
         }
         fs_set_record_sink(&vm, NULL);
     }
+
+    if (argc == 3)
+        test_params(argv[2]);
 
     if (failures) {
         printf("test_api: %d failures\n", failures);

@@ -1,16 +1,20 @@
 """Command line front end:  python3 -m flowscript <command> ...
 
-  compile  FILE.fs [-o OUT.fsb] [-g] [--size]
-                                        compile to bytecode (-g: include debug section)
+  compile  FILE.fs [-o OUT.fsb] [-g] [--no-help] [--size]
+                                        compile to bytecode (-g: include debug section;
+                                        --no-help: leave the parameters' help text out)
+  params   FILE.fs|FILE.fsb             list the parameters (type, default, range, help)
+                                        and the rules they must keep
   size     FILE.fs|FILE.fsb [-g] [--json]
                                         where the image bytes go, RAM needed by the C VM,
                                         smallest FS_* build settings, optimization hints
   disasm   FILE.fs|FILE.fsb             print a disassembly
   fmt      FILE.fs [-w]                 print (or rewrite) in canonical format
   ast      FILE.fs                      print the visual model (AST JSON)
-  run      FILE.fs|FILE.fsb [SCENARIO] [--record OUT.rec] [--observe OUT.obs]
-                                        run with stubbed externs, print trace (and record it,
-                                        or write the observation stream: monitor mode)
+  run      FILE.fs|FILE.fsb [SCENARIO] [--param NAME=VALUE ...] [--record OUT.rec]
+           [--observe OUT.obs]          run with stubbed externs, print trace (and record it,
+                                        or write the observation stream: monitor mode);
+                                        --param sets a parameter before the start
   replay   FILE.fs|FILE.fsb REC|- [--svg OUT.svg] [--image DEVICE.fsb]
                                         replay a recording (- : stream it from stdin, e.g. a
                                         serial port; binary, or text with #FS: lines; a
@@ -49,6 +53,39 @@ def load_program(path):
     return prog
 
 
+def params_text(prog):
+    """`flowscript params`: the parameters and rules, one per line."""
+    from . import values as V
+    if not prog.param_info:
+        return "no parameters\n"
+    lines = []
+    for i, (name, help_, lo, hi) in enumerate(prog.param_info):
+        v = prog.globals[i]
+        line = "param %s %s = %s" % (V.TYPE_NAMES[V.type_of(v)], name, V.show(v))
+        if lo is not None:
+            line += " in %s..%s" % (V.show(lo), V.show(hi))
+        lines.append(line + ("   # " + help_.replace("\n", " ") if help_ else ""))
+    for m in prog.rules:
+        lines.append("require: %s" % m)
+    return "\n".join(lines) + "\n"
+
+
+def preset_lines(prog, settings):
+    """--param NAME=VALUE ... as scenario 'preset' lines (a str value is quoted as given)."""
+    from . import values as V
+    out = []
+    for s in settings:
+        name, sep, text = s.partition("=")
+        i = prog.param_index(name.strip())
+        if not sep or i < 0:
+            known = ", ".join(p[0] for p in prog.param_info) or "none"
+            raise FlowError("--param %s: expected NAME=VALUE with a parameter of the program (%s)" % (s, known))
+        if V.type_of(prog.globals[i]) == V.STR and not text.startswith('"'):
+            text = V.quote(text.encode("utf-8"))
+        out.append("preset %s %s\n" % (name.strip(), text))
+    return "".join(out)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="flowscript", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -57,7 +94,10 @@ def main(argv=None):
     p.add_argument("file")
     p.add_argument("-o", "--output")
     p.add_argument("-g", "--debug", action="store_true")
+    p.add_argument("--no-help", action="store_true", help="leave the parameters' help text out of the image")
     p.add_argument("--size", action="store_true", help="print the size report")
+    p = sub.add_parser("params")
+    p.add_argument("file")
     p = sub.add_parser("size")
     p.add_argument("file")
     p.add_argument("-g", "--debug", action="store_true", help="include the debug section")
@@ -72,6 +112,8 @@ def main(argv=None):
     p = sub.add_parser("run")
     p.add_argument("file")
     p.add_argument("scenario", nargs="?")
+    p.add_argument("--param", action="append", default=[], metavar="NAME=VALUE",
+                   help="set a parameter before the start (repeatable)")
     p.add_argument("--record", help="write the recording (inputs) to this file")
     p.add_argument("--observe", help="write the observation stream (monitor mode, SPEC 10.5) to this file")
     p = sub.add_parser("replay")
@@ -107,7 +149,7 @@ def main(argv=None):
             for w in dbg.warnings:
                 print("%s: line %d: warning: %s" % (args.file, w["line"], w["msg"]), file=sys.stderr)
             out = args.output or os.path.splitext(args.file)[0] + ".fsb"
-            data = prog.to_bytes(debug=args.debug)
+            data = prog.to_bytes(debug=args.debug, help=not args.no_help)
             with open(out, "wb") as f:
                 f.write(data)
             print("%s: %d bytes (%d bytes code)" % (out, len(data), len(prog.code)))
@@ -124,6 +166,8 @@ def main(argv=None):
                 print(json.dumps(rep, indent=1))
             else:
                 sys.stdout.write(format_report(rep, os.path.basename(args.file)))
+        elif args.cmd == "params":
+            sys.stdout.write(params_text(load_program(args.file)))
         elif args.cmd == "disasm":
             sys.stdout.write(disassemble_text(load_program(args.file)))
         elif args.cmd == "fmt":
@@ -144,6 +188,7 @@ def main(argv=None):
             if args.scenario:
                 with open(args.scenario) as f:
                     text = f.read()
+            text = preset_lines(prog, args.param) + text
             sink = osink = None
             if args.record:
                 rec = open(args.record, "wb")

@@ -4,11 +4,13 @@ See SPEC.md section 8 for the normative description.
 """
 
 import struct
+from collections import namedtuple
 
-from .values import pack_value, unpack_value, TYPE_NAMES, NONE_TYPE, show, BUILTINS
+from .values import pack_value, unpack_value, TYPE_NAMES, NONE_TYPE, show, BUILTINS, type_of
 
 MAGIC = b"FSB1"
-FORMAT_VERSION = 4
+FORMAT_VERSION = 5
+HEADER_SIZE = 40
 FLAG_DEBUG = 1
 # Features the program needs from the VM.  A C VM built without one (FS_NO_FLOAT,
 # FS_NO_TIME, FS_NO_STR) refuses images that set its flag.
@@ -22,8 +24,9 @@ FEATURES = [(FLAG_FLOAT, "float", "FS_NO_FLOAT"), (FLAG_TIME, "time", "FS_NO_TIM
 TEXT_BUILTINS = (1, 6, 7, 8)   # float(str), str(float), str(time), time(str)
 NONE16 = 0xFFFF
 
-EV_BOOT, EV_ENTER, EV_EXIT = 0, 1, 2
-BUILTIN_EVENTS = ["boot", "enter", "exit"]
+EV_BOOT, EV_ENTER, EV_EXIT, EV_PARAMS = 0, 1, 2, 3
+BUILTIN_EVENTS = ["boot", "enter", "exit", "params"]
+PARAM_RANGE = 1      # params section flags: the parameter has a range
 
 # name -> (opcode, operand kind)   operand kinds: None, i32, i8, u8, u16, f64, i64
 OPCODES = {
@@ -68,6 +71,12 @@ def unpack_types(v, n):
     return tuple((v >> (2 * i)) & 3 for i in range(n))
 
 
+class Param(namedtuple("Param", "name type default lo hi help")):
+    """A parameter of a program: its name, type ("int", "float", "str" or "time"), default,
+    range (lo, hi; None without one) and help text (None without one)."""
+    __slots__ = ()
+
+
 class Program:
     """In-memory representation of a compiled program (mirrors the .fsb file)."""
 
@@ -82,6 +91,9 @@ class Program:
         self.timers = []       # event index
         self.funcs = []        # (name, argc, nlocals, offset)
         self.handlers = []     # (state|None, event, argc, nlocals, offset)
+        self.param_info = []   # (name, help or None, lo or None, hi or None): parameter i is global i
+        self.rules = []        # the rules' messages (str), in source order
+        self.check = None      # code offset of the check routine (None: no rules)
         self.code = b""
         # debug info (optional)
         self.lines = []        # (pc, line, node)
@@ -123,7 +135,22 @@ class Program:
         with open(path, "wb") as f:
             f.write(self.to_bytes(debug))
 
-    def to_bytes(self, debug=False):
+    @property
+    def params(self):
+        """The parameters (SPEC 4.5): [Param(name, type, default, lo, hi, help)], values as
+        plain Python (int, float, str, datetime); lo and hi None without a range."""
+        from .api import _to_py
+        return [Param(n, TYPE_NAMES[type_of(self.globals[i])], _to_py(self.globals[i]),
+                      None if lo is None else _to_py(lo), None if hi is None else _to_py(hi), h)
+                for i, (n, h, lo, hi) in enumerate(self.param_info)]
+
+    def param_index(self, name):
+        for i, p in enumerate(self.param_info):
+            if p[0] == name:
+                return i
+        return -1
+
+    def to_bytes(self, debug=False, help=True):
         strings = list(self.strings)
 
         def sidx(s):
@@ -142,6 +169,12 @@ class Program:
         fns = b"".join(struct.pack("<HBBH", sidx(n), a, l, o) for n, a, l, o in self.funcs)
         hds = b"".join(struct.pack("<HHBBH", NONE16 if s is None else s, e, a, l, o)
                        for s, e, a, l, o in self.handlers)
+        def bound(v):
+            return pack_value(v, lambda b: 0)[1:] if v is not None else bytes(8)
+        prm = b"".join(struct.pack("<HHB3x", sidx(n), sidx(h) if help and h else NONE16,
+                                   PARAM_RANGE if lo is not None else 0) + bound(lo) + bound(hi)
+                       for n, h, lo, hi in self.param_info)
+        rls = b"".join(struct.pack("<H", sidx(m)) for m in self.rules)
         dbg = b""
         if debug:
             dbg = struct.pack("<H", len(self.lines))
@@ -153,12 +186,13 @@ class Program:
             b = s.encode("utf-8", "surrogateescape")
             strs += struct.pack("<H", len(b)) + b + b"\x00"
         header = MAGIC + struct.pack(
-            "<HHHHHHHHHHHHI", FORMAT_VERSION, (FLAG_DEBUG if debug else 0) | features(self), name_idx,
+            "<HHHHHHHHHHHHIHHHH", FORMAT_VERSION, (FLAG_DEBUG if debug else 0) | features(self), name_idx,
             self.version & 0xFFFF, len(strings), len(self.globals), len(self.externs),
             len(self.events), len(self.states), len(self.timers), len(self.funcs),
-            len(self.handlers), len(self.code))
-        assert len(header) == 32
-        return header + strs + glb + ext + evs + sts + tms + fns + hds + self.code + dbg
+            len(self.handlers), len(self.code), len(self.param_info), len(self.rules),
+            NONE16 if self.check is None else self.check, 0)
+        assert len(header) == HEADER_SIZE
+        return header + strs + glb + prm + rls + ext + evs + sts + tms + fns + hds + self.code + dbg
 
     @classmethod
     def from_bytes(cls, data):
@@ -175,12 +209,13 @@ class Program:
     def _from_bytes(cls, data):
         if data[:4] != MAGIC:
             raise ValueError("not a FlowScript bytecode file")
-        (ver, flags, name_idx, pver, ns, ng, nx, ne, nst, nt, nf, nh,
-         csize) = struct.unpack_from("<HHHHHHHHHHHHI", data, 4)
+        (ver,) = struct.unpack_from("<H", data, 4)
         if ver != FORMAT_VERSION:
             raise ValueError("unsupported bytecode version %d" % ver)
+        (flags, name_idx, pver, ns, ng, nx, ne, nst, nt, nf, nh,
+         csize, npr, nru, chk, _res) = struct.unpack_from("<HHHHHHHHHHHIHHHH", data, 6)
         p = cls()
-        off = 32
+        off = HEADER_SIZE
         for _ in range(ns):
             (ln,) = struct.unpack_from("<H", data, off)
             if len(data) < off + 3 + ln:
@@ -190,6 +225,21 @@ class Program:
         for _ in range(ng):
             p.globals.append(unpack_value(data, off, p.strings))
             off += 9
+        if npr > ng:
+            raise ValueError("corrupt bytecode image: more parameters than globals")
+        for i in range(npr):
+            n, h, fl = struct.unpack_from("<HHB", data, off)
+            lo = hi = None
+            if fl & PARAM_RANGE:
+                gt = bytes([type_of(p.globals[i])])
+                lo = unpack_value(gt + data[off + 8:off + 16], 0, p.strings)
+                hi = unpack_value(gt + data[off + 16:off + 24], 0, p.strings)
+            p.param_info.append((p.strings[n], None if h == NONE16 else p.strings[h], lo, hi))
+            off += 24
+        for _ in range(nru):
+            p.rules.append(p.strings[struct.unpack_from("<H", data, off)[0]])
+            off += 2
+        p.check = None if chk == NONE16 else chk
         for _ in range(nx):
             n, a, r, ts = struct.unpack_from("<HBBI", data, off)
             p.externs.append((p.strings[n], a, unpack_types(ts, a), r))
@@ -295,7 +345,9 @@ def operand_comment(prog, name, val, local_names=None):
             b = BUILTINS[val]
             return "%s(%s) -> %s" % (b[0], ", ".join(TYPE_NAMES[t] for t in b[1]), TYPE_NAMES[b[2]])
         if name in ("LOADG", "STOREG"):
-            return prog.global_names[val] if prog.global_names else ""
+            if prog.global_names:
+                return prog.global_names[val]
+            return prog.param_info[val][0] if val < len(prog.param_info) else ""   # names kept without -g
         if name in ("LOADL", "STOREL") and local_names:
             return local_names[val] if val < len(local_names) else ""
         if name == "CALL":
@@ -333,6 +385,8 @@ def code_labels(prog):
     for st, ev, _a, _l, off in prog.handlers:
         evn = prog.events[ev][0]
         labels[off] = ("on %s" % evn) if st is None else ("%s: on %s" % (prog.states[st], evn))
+    if prog.check is not None:
+        labels[prog.check] = "check (rules)"
     return labels
 
 
@@ -368,6 +422,10 @@ def disassemble_text(prog):
     for i, v in enumerate(prog.globals):
         name = prog.global_names[i] if i < len(prog.global_names) else ""
         lines.append("; global %d: %s = %s" % (i, name, show(v)))
+    for i, (n, _h, lo, hi) in enumerate(prog.param_info):
+        lines.append("; param  %d: %s%s" % (i, n, (" in %s..%s" % (show(lo), show(hi))) if lo is not None else ""))
+    for i, m in enumerate(prog.rules):
+        lines.append("; rule   %d: %s" % (i + 1, show_str(m)))
     for i, n in enumerate(prog.states):
         lines.append("; state  %d: %s" % (i, n))
     for ins in disassemble(prog):

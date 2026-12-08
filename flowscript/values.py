@@ -758,6 +758,11 @@ def binary(op, a, b):
     raise ValueFault(TYPE_MISMATCH)
 
 
+def in_range(v, lo, hi):
+    """lo <= v <= hi for a parameter's range (a nan float is in no range)."""
+    return bool(binary("<=", lo, v)) and bool(binary("<=", v, hi))
+
+
 def binary_type(op, ta, tb):
     """Result type of `a op b` after int->float promotion, or None if not allowed.
 

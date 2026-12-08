@@ -378,6 +378,8 @@ const FC = (function () {
         case "event": k = "event"; t = it.name + (it.params.length ? "(" + typedParams(it) + ")" : ""); break;
         case "timer": k = "timer"; t = it.name; break;
         case "const": k = "const"; t = it.name + " = " + exprStr(it.value); break;
+        case "param": k = "param"; t = it.vtype + " " + it.name + " = " + exprStr(it.value); break;
+        case "require": k = "require"; t = exprStr(it.cond); break;
         case "var": k = it.vtype || "int"; t = it.name + (it.value ? " = " + exprStr(it.value) : ""); break;
       }
       if (k) out.push({ k, t: clip(t, 38), node: it });

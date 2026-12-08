@@ -1,4 +1,4 @@
-# FlowScript — Language & Bytecode Specification (v2)
+# FlowScript — Language & Bytecode Specification (v5)
 
 FlowScript is a small, event-driven scripting language for describing the *internal
 flow* of a larger system. The host system (firmware written in C, a Python service, …)
@@ -22,11 +22,13 @@ v2 added the types `float`, `str` and `time` to v1's single int type; variables 
 declared with their type (`int x = 0`) instead of `var`. v3 made it a strict state
 machine: only states handle events (`any_state` is gone, `on boot` lives in the initial
 state), functions can return several results (`a, b = f(x)`), and a periodic timer
-restarted with the same period keeps running across transitions. v4 (this document)
-adds log statements (`warning "x is {x}"`, see 5.1), and snapshots, recordings and
-replay (section 10). Older images are rejected (format version 4). The 0.5 tools keep
-format 4 and add ways to follow a device: recordings as text lines on a shared console
-(10.4) and observation streams, monitor mode (10.5).
+restarted with the same period keeps running across transitions. v4 added log
+statements (`warning "x is {x}"`, see 5.1), and snapshots, recordings and replay
+(section 10). The 0.5 tools kept format 4 and added ways to follow a device: recordings
+as text lines on a shared console (10.4) and observation streams, monitor mode (10.5).
+v5 (this document) adds **parameters** (4.5): typed, read-only settings the host gives
+a program, declared in the source with their defaults, ranges and rules, so one image
+runs with many configurations. Older images are rejected (format version 5).
 
 ---
 
@@ -100,6 +102,11 @@ state driving:
 
 Keywords: `flow version extern event timer const int float str time func on state initial
 pass if elif else while goto_state raise_event start every stop return and or xor not true false`.
+`param` and `require` are declarations only at the start of a top-level line, and `in`
+only after a parameter's default (4.5); elsewhere the three words stay usable as names
+(an existing `extern param(str name) -> float` still compiles). `..` separates the bounds
+of a parameter's range (`in 1..3600`); a number directly before it ends there (`1..3600`
+is `1`, `..`, `3600`).
 `int`, `float`, `str` and `time` also name the conversion functions (`float(n)`).
 
 ## 3. Values
@@ -178,8 +185,10 @@ the same machine).
 | `event NAME[(int a, float b)]` | An event the host (or the script, via `raise_event`) can raise. Up to 8 typed parameters. |
 | `timer NAME` | A VM-managed timer. A timer is also an event with the same name. |
 | `const NAME = expr` | Compile-time constant of any type (the expression must be constant; pure built-ins fold, e.g. `time(2026, 1, 1)`). |
+| `param TYPE NAME = expr [in LO..HI]` | Parameter: a read-only setting the host gives the program, with a constant default and an optional range (see 4.5). |
+| `require expr: "message"` | A rule the parameters must keep (see 4.5). |
 | `TYPE NAME [= expr]` | Global variable (`int`, `float`, `str` or `time`); the initial value must be constant (default: the zero value). Only event handlers can use it, not functions. |
-| `func NAME(int a, float b) [-> TYPE, ...]:` + block | User function (sub-process). It cannot read or write globals: data comes in as parameters and goes out with `return` (or `raise_event`), so only event handlers change program state. It may return several results (up to 8, see 4.4). Falling off the end returns the zero value of each result type. |
+| `func NAME(int a, float b) [-> TYPE, ...]:` + block | User function (sub-process). It can read parameters but cannot read or write globals: data comes in as parameters and goes out with `return` (or `raise_event`), so only event handlers change program state. It may return several results (up to 8, see 4.4). Falling off the end returns the zero value of each result type. |
 | `initial state NAME:` + block | The state the program starts in (required when there are 2+ states). |
 | `state NAME:` + block | A state: its variables (`TYPE NAME = value`, first), then its `on` handlers (or just `pass`). |
 
@@ -206,6 +215,8 @@ that holds it.
     state is never entered. It cannot use the initial state's variables (entering the
     state resets them right after); timers it starts belong to the initial state.
   * `enter` / `exit` – run when the state is entered / left.
+  * `params` – the host changed parameters (4.5); queued like any event, so only
+    states that handle it react.
 * Handlers **run to completion**. There is no blocking `wait`; use timers.
 
 ### 4.2 State variables
@@ -264,6 +275,121 @@ state trading:
 * Externs return at most one value.
 * Bytecode: `RETN n` returns the n results in order; the caller stores them from the
   top of the stack (the last result first).
+
+### 4.5 Parameters
+
+A program's settings are **parameters**: typed values the host gives the program, which
+it reads like constants. They are declared in the source, with their defaults, ranges,
+help and the rules they must keep, so the program says what it can be configured with and
+one image runs with any configuration (the image, and its hash, do not change with the
+values).
+
+```flowscript
+# narrowest half spread (bps)
+param float floor_bps = 2.0
+param float ceiling_bps = 20.0       # widest half spread (bps)
+param float calm_vol_bps = 4.0
+param float storm_vol_bps = 8.0
+param int calm_for = 60s in 1s..1h   # calm this long before quoting
+param str venue = "lead"
+
+require floor_bps > 0 and floor_bps <= ceiling_bps: "need 0 < floor_bps <= ceiling_bps"
+require storm_vol_bps >= calm_vol_bps: "storm_vol_bps must be at least calm_vol_bps"
+
+event tick
+float learnt = 0.0
+
+func half(float bps) -> float:
+  return min(max(bps, floor_bps), ceiling_bps)
+
+initial state waiting:
+  time calm_since
+  on enter:
+    calm_since = now()
+  on tick:
+    if now() - calm_since >= calm_for:
+      info "calm for {calm_for} ms on {venue}: quoting at {half(learnt)} bps"
+      goto_state quoting
+  on params:
+    learnt = 0.0
+
+state quoting:
+  pass
+```
+
+**Declaration.** `param TYPE NAME = expr [in LO..HI]` at the top level.
+
+* The default must be constant (as for `const`) and of the declared type (an int converts
+  to a float).
+* The range is optional, inclusive, and only for `int`, `float` and `time`; `LO` and `HI`
+  are constants of the parameter's type (an int converts to a float) with `LO <= HI`.
+* The parameter's note (comment lines directly above it, or a comment at the end of its
+  line, see 2) is its **help**, stored in the image for the host (a settings form, a
+  command line `--help`).
+* At most 64 parameters per program.
+
+**Use.** A parameter is read by name, anywhere an expression is allowed at run time: in
+handlers, **in functions** (a parameter is an input, like an extern's result, so
+functions stay free of program state), in log templates (`{calm_secs}`). It cannot be
+assigned (a compile error), and no local, handler parameter or state variable may have
+its name. It is not constant: it cannot be used in a `const`, in a global's or state
+variable's initial value, in another parameter's default or range, and the compiler does
+not fold it.
+
+**Rules.** `require expr: "message"` at the top level states a rule over the parameters.
+
+* `expr` is an int condition that may use parameters, constants, literals, operators and
+  the built-in functions except `now()`; not globals, externs or functions. So a rule
+  depends only on the parameters' values and every VM gives it the same result.
+* The message is a plain string literal (no `{...}`), for the person who chose the
+  values; it should name the parameters involved.
+* The compiler evaluates every rule and range on the defaults: defaults that break one
+  are a compile error. The defaults are therefore always a valid configuration.
+* At most 32 rules per program.
+
+**Changing parameters.** The host sets parameters in a **change**: any number of
+parameters, applied at once or not at all (`fs_set_params`, `Machine.set_params`, see 7).
+
+1. The VM must have no handler running (`FS_ERR_BUSY`); queued events may wait. A
+   handler therefore never sees a parameter change under it, and never sees half of a
+   change.
+2. Each value must have its parameter's type (an int is accepted for a float) and lie in
+   its range. A parameter named twice takes the last value.
+3. The rules are checked on the new values (all parameters: the changed ones and the
+   others' current values), in source order; the first broken rule rejects the change
+   with its message. The check runs to completion inside the call, with the instruction
+   budget of a handler; a fault in it (`int(nan)` …, budget) rejects the change with
+   that fault code (it is not reported to `on_fault`). It calls no host function and
+   touches no global; its instructions are not steps (10.2).
+4. Accepted: the values are stored and, if the VM has been started, the built-in event
+   `params` is queued (fault 7 if the queue is full: the values are kept, the event is
+   lost). Rejected: nothing changes.
+
+A change that sets every parameter to the value it already holds is accepted and still
+queues `params`. Setting parameters before `start()` is how a host configures a program:
+nothing is queued then, and `boot` and the first `enter` see the values.
+
+**Lifetime.** `fs_load` gives every parameter its default. `reset()` and `start()` keep
+the current values (the configuration is the host's, not part of the run; a parameter's
+run-time string keeps its string slot across `reset()`, every other slot is freed);
+restoring a snapshot sets the snapshot's values (10.1), since a snapshot is the whole
+picture of a run.
+
+**Implementation.** A parameter is a global slot (read with `LOADG`), numbered before the
+other globals; the image's params section (8) names it and gives its range and help.
+The compiler emits the rules as one **check routine** in the code section: it runs like
+a handler without arguments and returns 0 if every rule holds, or `k` (1-based) for the
+first broken rule. Its offset is in the header; a program without rules has none. A
+change stores the new values in the parameters' slots, runs the routine, and puts the old
+values back if it is rejected. While a change is checked, both the old and the new values
+are roots for the string collector (7.1).
+
+The check routine only computes. Only a corrupt image could give it an instruction that
+changes the program or reaches the host, so `STOREG`, `XCALL`, `GOTO`, `EMIT`, `TSTART`,
+`TEVERY`, `TSTOP`, the log instructions and `BUILTIN 11` (`now()`) fault with 5 there
+(after the step's budget check, as any instruction). A result that is not an int faults
+with 10, a number that is not a rule (below 0 or above `n_rules`) with 5; `RETN` at its
+base frame returns 0.
 
 ## 5. Statements (= flowchart nodes)
 
@@ -374,6 +500,7 @@ host                       VM
 ----                       --
 fs_load(bytecode)  ───────▶ verify header, tables
 fs_bind("led", fn) ───────▶ resolve externs by name (all must be bound)
+fs_set_params(...) ───────▶ check ranges and rules, store (see 7.2)
 fs_start()         ───────▶ queue: boot, enter(initial state)
 fs_post(ev, args)  ───────▶ event queue (fixed size, typed arguments)
 fs_tick(ms)        ───────▶ timers → event queue
@@ -479,15 +606,67 @@ wrong type is refused (`FS_ERR_ARG`) without a fault.
 
 `now()` reads the host clock (`fs_set_clock`, `VM(clock=...)`); without one it is 0.
 
+### 7.2 Parameters in the host
+
+**C.** Parameters are numbered `0 .. fs_param_count() - 1` in source order (the same
+numbers as their global slots).
+
+```c
+int  fs_param_count(const fs_vm *vm);
+int  fs_param_id(const fs_vm *vm, const char *name);     /* -1 if unknown           */
+const char *fs_param_name(const fs_vm *vm, int p);       /* NULL if unknown         */
+const char *fs_param_help(const fs_vm *vm, int p);       /* NULL: none or stripped  */
+int  fs_param_type(const fs_vm *vm, int p);              /* FS_INT.., -1            */
+fs_value fs_param(const fs_vm *vm, int p);               /* current value           */
+fs_value fs_param_default(const fs_vm *vm, int p);
+int  fs_param_range(const fs_vm *vm, int p, fs_value *lo, fs_value *hi); /* 1: has one */
+int  fs_rule_count(const fs_vm *vm);
+const char *fs_rule_message(const fs_vm *vm, int r);     /* NULL if unknown         */
+
+/* One change (4.5): n parameters by number, with their values.  On a rejection
+ * *why (if not NULL) says why: see the return values. */
+int  fs_set_params(fs_vm *vm, const int *params, const fs_value *values, int n, int *why);
+```
+
+| Result | Meaning | `*why` |
+|---|---|---|
+| `FS_OK` | accepted; `params` queued if started | – |
+| `FS_ERR_BUSY` | a handler is running | – |
+| `FS_ERR_ARG` | unknown parameter, or a value of the wrong type | position in the arrays |
+| `FS_ERR_RANGE` (-15) | a value outside its parameter's range | the parameter |
+| `FS_ERR_RULE` (-16) | a rule is broken | the rule (0-based): `fs_rule_message` |
+| `FS_ERR_FAULT` (-17) | the check routine faulted | the fault code |
+| `FS_ERR_MEM` | no string slot for a `str` value (11), or it is too long (12) | the fault code |
+
+A rejected change reports no fault to `on_fault` (the host gets the reason from the
+result). `str` values are copied into string slots, like `fs_post`'s arguments. The checks
+are made in this order: busy; each value in turn (`FS_ERR_ARG`, `FS_ERR_MEM`); each value's
+range in turn; the rules. `fs_load` refuses an image with more than `FS_MAX_PARAMS`
+parameters (`FS_ERR_LIMIT`; default 16, the compiler allows 64; `flowscript size` gives a
+program's minimum).
+
+**Python.** `program.params` lists `Param(name, type, default, lo, hi, help)` (`lo` and
+`hi` are `None` without a range), `program.rules` the rules' messages.
+`Machine(program, params={...})` sets parameters before `start()`; `machine.params` is a
+dict of the current values; `machine.set_params(name=value, ...)` makes one change and
+raises `flowscript.ParamError` on a rejection (`.reason`: `"busy"`, `"arg"`, `"range"`,
+`"rule"`, `"fault"` or `"mem"`; `.why` as `*why` in C; `.message`; `.param` or `.rule`, the
+one at fault; `.fault` for a fault code). `machine["name"] = value` and the debugger's
+`set_global` refuse parameters: a change goes through the rules.
+
+**Command line.** `flowscript run FILE [SCENARIO] --param NAME=VALUE` (repeatable) sets
+parameters before the start; `flowscript params FILE` lists them (type, default, range,
+help) and the rules. `flowscript compile --no-help` leaves the help text out of the image.
+
 ## 8. Bytecode file format (`.fsb`)
 
 All integers little-endian. Strings are stored as `u16 len, bytes, 0x00` so a C host
 can point straight into the buffer.
 
 ```
-Header (32 bytes)
+Header (40 bytes)
   0  u8[4]  magic "FSB1"
-  4  u16    format version (4)
+  4  u16    format version (5)
   6  u16    flags            bit0: debug section present
                               bit1: needs float values     (refused by FS_NO_FLOAT builds)
                               bit2: needs time values      (refused by FS_NO_TIME builds)
@@ -508,10 +687,17 @@ Header (32 bytes)
  24  u16    n_funcs
  26  u16    n_handlers
  28  u32    code_size
+ 32  u16    n_params
+ 34  u16    n_rules
+ 36  u16    check routine    (code offset, 0xFFFF = none: no rules)
+ 38  u16    reserved (0)
 
 Sections, in this order, immediately after the header:
   strings   n_strings × { u16 len; u8 bytes[len]; u8 0 }
   globals   n_globals × { u8 type; 8 bytes }   initial value (see below), numbered as in 10.5
+  params    n_params  × { u16 name; u16 help (0xFFFF = none); u8 flags (bit0: has a range);
+                          u8[3] reserved; 8 bytes lo; 8 bytes hi }
+  rules     n_rules   × { u16 message }
   externs   n_externs × { u16 name; u8 argc; u8 return type; u32 parameter types }
   events    n_events  × { u16 name; u8 argc; u8 reserved; u16 parameter types }
   states    n_states  × { u16 name }
@@ -524,7 +710,12 @@ Sections, in this order, immediately after the header:
             n_globals × u16 name (string index)
 ```
 
-Events 0, 1, 2 are always the built-ins `boot`, `enter`, `exit` (argc 0). Each timer
+Events 0, 1, 2, 3 are always the built-ins `boot`, `enter`, `exit`, `params` (argc 0).
+Parameter `p` is global `p` (`n_params <= n_globals`): its type and default are the
+global's type and initial value; `lo` and `hi` are encoded like a global's value. A
+parameter's name is in the string table also without the debug section (the host sets
+parameters by name). The check routine runs like a handler with `argc` 0 and `nlocals` 0
+(its locals are pushed by its own code) and ends with `RET` of an int (4.5). Each timer
 owns one event (named like the timer). The code size is limited to 64 KiB (jump targets
 are absolute `u16`).
 
@@ -648,8 +839,10 @@ n_timers × { u8 flags (bit0 active, bit1 periodic), i32 period, i64 remaining, 
                                  a stopped timer is all zeros with owner -1
 ```
 
-Restoring replaces the run-time state (as `reset`, then the snapshot's state, globals and
-timers; no `boot`, no `enter`). It checks the hash, the counts and every global's type.
+Parameters are globals, so a snapshot carries their values.
+
+Restoring replaces the run-time state (as `reset`, then the snapshot's state, globals —
+the parameters included — and timers; no `boot`, no `enter`). It checks the hash, the counts and every global's type.
 In host-timer mode the host is asked to start every active timer again with its
 remaining time (built-in timers keep counting from where they were).
 
@@ -664,7 +857,7 @@ varint (ms), str varint length + bytes.
 
 | tag | frame | payload | when |
 |---|---|---|---|
-| 1 | START | u32 hash, u8 flags (bit0 host timers), bitmap of bound externs (⌈n/8⌉ bytes) | `start()` |
+| 1 | START | u32 hash, u8 flags (bit0 host timers), bitmap of bound externs (⌈n/8⌉ bytes), the parameters' values by their types (n_params from the image) | `start()` |
 | 2 | KEYFRAME | as START, then a snapshot (10.1) | `record_keyframe()`, `restore()` |
 | 3 | POST | varint event, its arguments by their declared types | the host posts an event |
 | 4 | POSTFAIL | varint fault | the host's post failed (fault 7, 11, 12) |
@@ -676,10 +869,12 @@ varint (ms), str varint length + bytes.
 | 10 | CLOCK | zigzag ms | `now()` read the clock |
 | 11 | RESET | – | `reset()` |
 | 12 | SETG | varint global, the value by its type | the debugger set a global (Python) |
+| 13 | PARAMS | varint n, n × { varint parameter, the value by its type } | the host's parameter change was accepted (rejected changes change nothing and are not recorded) |
 
-* Every call of `step` counts (also an idle one). The count is handed over as a STEPS
+* Every call of `step` counts (also an idle one). The check routine of a parameter change
+  (4.5) runs inside the change, not in steps. The count is handed over as a STEPS
   frame before the next host input (START, KEYFRAME, POST, POSTFAIL, TICK, EXPIRED,
-  RESET, SETG) and on `record_flush()`. RESULT, XFAULT and CLOCK happen inside steps and
+  RESET, SETG, PARAMS) and on `record_flush()`. RESULT, XFAULT and CLOCK happen inside steps and
   are emitted as they happen, so they come before the STEPS frame of those steps.
 * Events the VM queues itself (`raise_event`, timers) are not recorded: the replay
   queues them again.
@@ -691,8 +886,9 @@ A replay VM runs the same image. START/KEYFRAME set which externs are bound and 
 timers are host-managed, then `start()` (START) or restore the snapshot (KEYFRAME);
 RESULT, XFAULT and CLOCK frames are queued; STEPS n runs n steps, during which every
 extern call takes the next queued result (XFAULT: the call faults with that code) and
-every `now()` the next clock value; POST, POSTFAIL, TICK, EXPIRED, RESET and SETG repeat
-the input. The replay therefore goes through exactly the recorded run: the same states,
+every `now()` the next clock value; POST, POSTFAIL, TICK, EXPIRED, RESET, SETG and PARAMS
+repeat the input (START also sets the recorded parameters before `start()`). A PARAMS
+frame the replay VM rejects is an error. The replay therefore goes through exactly the recorded run: the same states,
 variables, log statements, raised events and faults. Frames before the first START or
 KEYFRAME are skipped. A frame of another image, or a missing result, is an error.
 
@@ -731,8 +927,8 @@ device's image. The VM writes it to an observe sink (`fs_set_observe_sink`,
 transport of 10.4). Tags start at 16, so a reader tells the two streams apart by their
 first frame.
 
-**Numbering.** Globals are numbered in source order: first the top-level variables, then
-the variables of each state, states in source order (not the state table's order, where
+**Numbering.** Globals are numbered in source order: first the parameters, then the
+top-level variables, then the variables of each state, states in source order (not the state table's order, where
 the initial state comes first). Every compiler numbers them so; a viewer gets the names by
 compiling the source and checks the stream's count and types against it.
 
@@ -757,7 +953,8 @@ When they are written:
   `restore()`. Both clear the pending changes.
 * A global is *changed* when a store gives it a value that differs from the one it holds
   (other type, or int/time value, float bits, str bytes); storing the same value is no
-  change. Changed globals are sent in one GLOBALS frame when a handler ends (normally, by
+  change. An accepted parameter change sends its changed parameters in a GLOBALS frame at
+  once. Changed globals are sent in one GLOBALS frame when a handler ends (normally, by
   `goto_state` or by a fault), before a STATE or HANDLER frame, and when a step finds
   nothing to do; nothing is sent if nothing changed. A global the host sets
   (`set_global`) is compared the same way. `reset()` drops pending changes.

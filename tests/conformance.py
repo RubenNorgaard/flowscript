@@ -56,7 +56,7 @@ def run(cmd):
     return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
-HOST_LINES = ("global[", "snapshot ", "restored", "fire ")   # the host's own trace lines
+HOST_LINES = ("global[", "snapshot ", "restored", "fire ", "params rejected ")   # the host's own trace lines
 
 
 def check_recording(name, tag, fsb, crec, precording, pout):

@@ -151,6 +151,11 @@ class Printer:
             self.emit(d, "const %s = %s" % (it["name"], expr_to_str(it["value"])))
         elif t == "var":
             self.emit(d, self.decl(it))
+        elif t == "param":
+            rng = (" in %s..%s" % (expr_to_str(it["lo"]), expr_to_str(it["hi"]))) if it.get("lo") is not None else ""
+            self.emit(d, "param %s %s = %s%s" % (it["vtype"], it["name"], expr_to_str(it["value"]), rng))
+        elif t == "require":
+            self.emit(d, "require %s: %s" % (expr_to_str(it["cond"]), _quote(it["message"])))
         elif t == "func":
             self.emit(d, "func %s%s%s:" % (it["name"], self.params(it.get("params", []), it.get("ptypes")),
                                           self.returns(it)))

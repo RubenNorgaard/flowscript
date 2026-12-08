@@ -12,6 +12,9 @@ Scenario file (one command per line, '#' comments outside quotes):
     host_timers           (anywhere) the host runs the timers: start/stop requests are
                           traced and `tick` does nothing
     fire TIMER            host timers: the host's timer fired, then run until idle
+    params NAME VALUE ... one parameter change (SPEC 4.5), then run until idle
+    preset NAME VALUE ... (anywhere) a parameter change before the start
+    reset                 reset (the parameters keep their values), start, run until idle
 
 Values are written by type: int 12, float 2.5 (also 1e-07, nan, inf), str "a b\n"
 (quoted, escapes \" \\ \n \t \xNN), time 2026-11-01T12:00:00.000Z (or ms in a scenario).
@@ -24,6 +27,7 @@ Trace lines:
     global[i] = v
     timer start|every NAME MS / timer stop NAME     (host_timers only)
     fire NAME ignored                               (timer was stopped meanwhile)
+    params rejected REASON WHY                      (busy/arg/range/rule/fault/mem, as fs_set_params)
 """
 
 from .vm import VM, IDLE
@@ -120,7 +124,7 @@ def run_scenario(prog, scenario_text, out, record=None, observe=None):
     def run():
         while True:
             r = vm.step()
-            if vm.state != last_state[0]:
+            if vm.state != last_state[0] and vm.state is not None:    # (None: after a reset)
                 last_state[0] = vm.state
                 out("state %s" % prog.states[vm.state])
             if r == IDLE:
@@ -132,6 +136,23 @@ def run_scenario(prog, scenario_text, out, record=None, observe=None):
         for i, v in enumerate(vm.globals):
             out("global[%d] = %s" % (i, V.show(v)))
 
+    def set_params(args):
+        from .vm import ParamError
+        changes = []
+        for name, text in zip(args[0::2], args[1::2]):
+            i = prog.param_index(name)
+            if i < 0:
+                raise ValueError("unknown parameter %r" % name)
+            v = V.parse_literal(V.type_of(prog.globals[i]), text)
+            changes.append((i, v.b if isinstance(v, V.Str) else v))
+        try:
+            vm.set_params(changes)
+        except ParamError as e:
+            out("params rejected %s %d" % (e.reason, e.why))
+
+    for cmd, args in cmds:
+        if cmd == "preset":
+            set_params(args)
     vm.start()
     run()
     for cmd, args in cmds:
@@ -158,8 +179,15 @@ def run_scenario(prog, scenario_text, out, record=None, observe=None):
             clock[0] = V.parse_literal(V.TIME, args[0]).ms
         elif cmd == "dump":
             dump()
-        elif cmd == "host_timers":
+        elif cmd in ("host_timers", "preset"):
             pass
+        elif cmd == "params":
+            set_params(args)
+            run()
+        elif cmd == "reset":
+            vm.reset()          # a state line only when the state differs (as a replay shows it)
+            vm.start()
+            run()
         elif cmd == "snapshot":
             snap[0] = vm.snapshot()
             out("snapshot " + snap[0].hex())
@@ -240,7 +268,8 @@ def monitor_trace(prog, frames, out, on_state=None):
                 on_state(name)
 
     def joined(start):
-        last[0] = mon.state             # a keyframe (restore): the state it is in, no line
+        if not start:                   # a keyframe (restore): the state it is in, no line
+            last[0] = mon.state         # (a START after a reset: a line only if the state differs)
 
     def call(name, args, result):
         if result is None:
