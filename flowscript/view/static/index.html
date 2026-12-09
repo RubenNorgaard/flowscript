@@ -151,7 +151,7 @@ function renderHeader() {
   $("sub").textContent = `${meta.name} · ${meta.file}` + (meta.device ? ` · device: ${meta.device}` : "");
   $("mode").textContent = meta.mode || "no frames yet";
   $("mode").hidden = !meta.mode;
-  $("input").textContent = meta.live ? (meta.eof ? `${meta.input} · ended` : `● ${meta.input}`) : `${meta.input} · file`;
+  $("input").textContent = meta.live ? (meta.eof ? `${meta.input} · ${meta.device_input ? "reconnecting…" : "ended"}` : `● ${meta.input}`) : `${meta.input} · file`;
   $("input").className = "pill " + (meta.live && !meta.eof ? "ok" : "");
   $("sync").textContent = meta.joined ? "in sync" : "waiting for START / keyframe";
   $("sync").className = "pill " + (meta.joined ? "ok" : "warn");

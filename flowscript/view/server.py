@@ -74,6 +74,7 @@ class Session:
         self.file = os.path.basename(program_path)
         self.input_label = input_label
         self.live = live
+        self.device_input = False       # a device the viewer opens again when it closes
         self.eof = False
         names = list(self.program.global_names or [])
         self.global_names = [names[i] if i < len(names) and names[i] else "global[%d]" % i
@@ -249,6 +250,13 @@ class Session:
             self.version += 1
             self.cond.notify_all()
 
+    def resume(self):
+        """The input is back (a device that was reopened)."""
+        with self.cond:
+            self.eof = False
+            self.version += 1
+            self.cond.notify_all()
+
     # ---- output ----------------------------------------------------------------------------
     def data(self, p, e, v, wait):
         with self.cond:
@@ -270,7 +278,7 @@ class Session:
                 "version": self.version,
                 "meta": {
                     "name": self.name, "file": self.file, "input": self.input_label,
-                    "live": self.live, "eof": self.eof, "joined": joined, "mode": self.mode,
+                    "live": self.live, "eof": self.eof, "device_input": self.device_input, "joined": joined, "mode": self.mode,
                     "device": device, "frames": self.frames, "bad": self.bad,
                     "has_source": self.source is not None, "globals": gl,
                     "states": list(self.program.states), "hashes": self.hashes, "notes": notes,
@@ -328,7 +336,24 @@ class Echo:
                 self.out = None
 
 
-def read_input(session, fd, echo):
+def _reopen(path, session):
+    """Wait for a serial device that went away (a board reset, a cable pulled) and open it
+    again.  Returns the new descriptor."""
+    import time
+    while True:
+        time.sleep(1.0)
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOCTTY", 0))
+        except OSError:
+            continue
+        session.resume()
+        session.feed([("text", "[view] %s is back: reading again" % path)])
+        return fd
+
+
+def read_input(session, fd, echo, reopen=None):
+    """reopen: the path of a device to open again when it closes (None: the end of the
+    input is the end)."""
     pending_lines = []
     dec = Decoder(lines=pending_lines.append)
     while True:
@@ -358,7 +383,15 @@ def read_input(session, fd, echo):
             session.feed(items)
         if not chunk:
             session.end()
-            return
+            if not reopen:
+                return
+            session.feed([("text", "[view] %s closed: waiting for it to come back" % reopen)])
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = _reopen(reopen, session)
+            dec = Decoder(lines=pending_lines.append)   # a fresh stream (the device starts over)
 
 
 # ---- HTTP -----------------------------------------------------------------------------------
@@ -436,7 +469,9 @@ def serve(program_path, input_path="-", image=None, port=8643, open_browser=True
     if echo is None:
         echo = not sys.stdout.isatty()
     out = Echo(sys.stdout.buffer if echo else None, stamp=live)
-    threading.Thread(target=read_input, args=(session, fd, out), daemon=True).start()
+    device = input_path if input_path != "-" and stat.S_ISCHR(os.fstat(fd).st_mode) else None
+    session.device_input = bool(device)
+    threading.Thread(target=read_input, args=(session, fd, out, device), daemon=True).start()
     try:
         httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(session))
     except OSError as e:
