@@ -3,6 +3,9 @@
   compile  FILE.fs [-o OUT.fsb] [-g] [--no-help] [--size]
                                         compile to bytecode (-g: include debug section;
                                         --no-help: leave the parameters' help text out)
+  check    FILE.fs|FILE.fsb --host HOST.fsh
+                                        does the script fit the host (its externs and
+                                        events, by name and types)? exit status 1 if not
   params   FILE.fs|FILE.fsb             list the parameters (type, default, range, help)
                                         and the rules they must keep
   size     FILE.fs|FILE.fsb [-g] [--json]
@@ -96,6 +99,9 @@ def main(argv=None):
     p.add_argument("-g", "--debug", action="store_true")
     p.add_argument("--no-help", action="store_true", help="leave the parameters' help text out of the image")
     p.add_argument("--size", action="store_true", help="print the size report")
+    p = sub.add_parser("check")
+    p.add_argument("file")
+    p.add_argument("--host", required=True, help="the host profile (.fsh)")
     p = sub.add_parser("params")
     p.add_argument("file")
     p = sub.add_parser("size")
@@ -166,6 +172,21 @@ def main(argv=None):
                 print(json.dumps(rep, indent=1))
             else:
                 sys.stdout.write(format_report(rep, os.path.basename(args.file)))
+        elif args.cmd == "check":
+            from .hostprofile import HostProfile
+            host = HostProfile.load(args.host)
+            if args.file.endswith(".fsb"):
+                prog = load_program(args.file)
+            else:
+                from .api import compile as compile_program
+                with open(args.file) as f:
+                    prog = compile_program(f.read())      # keeps the source: problems name their lines
+            problems = host.check(prog)
+            for pr in problems:
+                print("%s: %s" % (args.file, pr), file=sys.stderr)
+            if problems:
+                return 1
+            print("%s fits %s" % (args.file, host.name or args.host))
         elif args.cmd == "params":
             sys.stdout.write(params_text(load_program(args.file)))
         elif args.cmd == "disasm":

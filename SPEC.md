@@ -29,6 +29,9 @@ as text lines on a shared console (10.4) and observation streams, monitor mode (
 v5 (this document) adds **parameters** (4.5): typed, read-only settings the host gives
 a program, declared in the source with their defaults, ranges and rules, so one image
 runs with many configurations. Older images are rejected (format version 5).
+The 0.7 tools keep format 5 and add **host profiles** (section 11): what a host offers
+scripts, written in FlowScript, so a script is checked against its host before it is
+deployed.
 
 ---
 
@@ -966,3 +969,54 @@ When they are written:
 
 Timers, the event queue, locals and stepping are not observed: use a recording for those.
 
+## 11. Host profiles
+
+A host offers scripts a set of externs and events. A **host profile** writes that set
+down, in FlowScript, so a script can be checked against the host before it is deployed
+(`flowscript check app.fs --host host.fsh`, `flowscript.HostProfile`). By convention a
+profile's file name ends in `.fsh`.
+
+```flowscript
+flow bitmaker                     # optional: the host's name
+
+# The fair price of the instrument; 0 until known.  @read
+extern fair() -> float
+# Place or replace a quote (side 1 = buy, -1 = sell).  @action
+extern quote(int side, float price, float size_lots)
+# @pure
+extern clamp(float x, float lo, float hi) -> float
+
+# Every engine tick: quote here.
+event tick
+event fill(int side, float price, float size_lots)
+```
+
+* A profile holds only `extern` and `event` declarations and notes. Anything else
+  (states, functions, variables, constants, timers, parameters) is an error.
+* The note above a declaration is its documentation.
+* A tag in an extern's note says how a host that runs scripts out of process (a runner
+  daemon, a device) provides it. A tag is `@` and a word that doesn't follow a letter,
+  digit, `_` or `@`, so an address such as `ops@example.com` is not one.
+  * `@read`: returns a value the host knows, which a runner can answer from values the
+    host has pushed to it.
+  * `@action`: returns nothing; the call is handed to the host.
+  * `@pure`: computed from its arguments alone.
+
+  Without a tag an extern that returns a value is `@read`, and one that returns nothing
+  is `@action`. An `@action` that returns a value, a `@read` or `@pure` that returns
+  nothing, an unknown tag, two tags, and a tag on an event are errors.
+* The tags change nothing in a script. Scripts declare their externs and events as
+  before, and the compiler doesn't read profiles.
+
+**Checking a script.** A script fits a host when:
+
+1. every extern it declares is in the profile, with the same parameter types and the same
+   return type (or none); and
+2. every event it declares is in the profile, with the same parameter types, unless the
+   script raises it itself (`raise_event`) and the profile doesn't declare it: such
+   an event is the script's own.
+
+Parameter names don't matter, only their types. Timers and the built-in events (`boot`,
+`enter`, `exit`, `params`) are the script's. A script may use fewer externs and events
+than the host offers. The check works on source (problems carry its line numbers) and
+on bytecode (from the image's tables).

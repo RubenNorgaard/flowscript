@@ -197,6 +197,40 @@ It returns notes on what may behave differently, chiefly timers started from
 `any_state`, which now stop when their state is left. Bytecode is format version 3:
 recompile `.fsb` files.
 
+### Host profiles: does a script fit its host?
+
+A host profile (`.fsh`) lists the externs and events a host offers, in FlowScript, with
+their documentation (SPEC 11). Check a script against it before you deploy it:
+
+```flowscript
+flow tracker_firmware
+# Battery voltage in millivolts.  @read
+extern battery_mv() -> int
+# Send the current position to the server.  @action
+extern send_position(int reason)
+# The user button was pressed.
+event button
+```
+
+```
+$ flowscript check gps_tracker.fs --host hosts/tracker.fsh
+gps_tracker.fs fits tracker_firmware
+$ flowscript check typo.fs --host hosts/tracker.fsh
+typo.fs: line 9: the host has no extern battery_mV (did you mean battery_mv?)
+typo.fs: line 10: extern send_position(int reason, int now): the host has send_position(int reason)
+```
+
+```python
+host = flowscript.HostProfile.load("hosts/tracker.fsh")
+host.check(program)              # [] or [Problem(line, message), ...]
+host.externs["battery_mv"]       # Extern(name, params, returns, kind, doc, line)
+```
+
+An extern's tag says how a runner outside the host provides it: `@read` returns a value
+the host knows, `@action` hands a call to the host, `@pure` depends on its arguments
+alone. Events a script raises itself (`raise_event`) need no host.
+`examples/hosts/tracker.fsh` is the profile of the tracker example.
+
 ### Flowcharts as SVG
 
 ```python
