@@ -1,7 +1,7 @@
 flow blink
 
-# Blink the LED: the timer moves between two states, off and on.  The BOOT button toggles
-# between red and green (on a board with an RGB LED).
+# The LED as three states: the timer moves on from off to blue to green and back to off,
+# and the BOOT button moves on at once.  (A board with a plain LED shows both colours as on.)
 # Deploy another script with
 #   flowscript device --port /dev/ttyACM0 deploy app.fs --board esp32c6-devkitc-1
 param int period = 500 in 50..5000
@@ -12,44 +12,48 @@ event button(bool pressed)
 
 timer t
 
-bool green = false
-
-func show(bool green):
-  if green:
-    led(0, 40, 0)
-  else:
-    led(40, 0, 0)
-
-# the same period in both states: the timer keeps its rhythm across the transitions
+# the same period in every state: the timer keeps its rhythm across the transitions
 initial state led_off:
   on enter:
     led(0, 0, 0)
     start t every period
 
   on t:
-    goto_state led_on
+    goto_state led_blue
+
+  on button(pressed):
+    if pressed:
+      goto_state led_blue
 
   on params:
     start t every period
 
+state led_blue:
+  on enter:
+    led(0, 0, 40)
+    start t every period
+
+  on t:
+    goto_state led_green
+
   on button(pressed):
     if pressed:
-      green = not green
-      info "green {green}"
+      goto_state led_green
 
-state led_on:
+  on params:
+    start t every period
+
+state led_green:
   on enter:
-    show(green)
+    led(0, 40, 0)
     start t every period
 
   on t:
     goto_state led_off
 
-  on params:
-    start t every period
-
   on button(pressed):
     if pressed:
-      green = not green
-      show(green)
-      info "green {green}"
+      goto_state led_off
+
+  on params:
+    start t every period
