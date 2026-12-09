@@ -56,6 +56,7 @@ clock mode, and a run state: running or stopped.
 | `source R` | `= HEX` (empty: deployed without source) |
 | `store R` | `= NAME(ARGS) VALUE` per entry of its store (section 3) |
 | `snapshot R` | Writes the snapshot now: `ok BYTES` |
+| `profile R` | Per handler since deploy: `= handler STATE EVENT RUNS INSTRUCTIONS MAX FAULTS`. Also `= extern NAME CALLS`, `= budget N` (instructions per handler run), `= run_us`, `= max_run_us`. These are the counts `flowscript profile` gets by replaying a recording. |
 
 **Files.** `STATE_DIR/R/` holds `image.fsb`, `source.fs`, `kinds`, `params`, `clock`,
 `snapshot`, `store`, `rng` and `running` (a marker).
@@ -143,6 +144,38 @@ trip per call would make every handler as slow as the network.
 * `flowscript ctl` is the same as a command line (`flowscript ctl help`).
 * Several servers means several daemons; a client connects to each and decides where
   runners go.
+
+## 7. fsdev: one program on a device
+
+The device runtime (`c/fsdev.c`; the ESP-IDF port in `esp/`, the desktop simulator
+`c/fsdev-sim`) speaks a small version of this protocol over the device's console. The console
+is shared with boot messages and the firmware's own logs, so every line carries a marker,
+and anything without one is left alone:
+
+| line | from | meaning |
+|---|---|---|
+| `#FC WORDS...` | host | a request |
+| `#FR = ...` | device | a data line of the answer |
+| `#FR ok [WORDS]` / `#FR err CODE MESSAGE` | device | the end of the answer |
+| `#FN KIND WORDS...` | device | a notice: `log LEVEL "TEXT"`, `fault CODE PC STATE`, `start HOW`, `sleep MS` |
+| `#FS:...` | device | an observation frame (SPEC 10.4/10.5), while observed |
+
+Requests: `hello` (`ok fsdev 1 BOARD loaded|empty`), `status` (`run`, `board`,
+`image HASH NAME SLOT`, `state`, `param NAME VALUE`, `global I VALUE`, `fault ...`, `stat ...`),
+`params NAME VALUE ...` (atomic, as on fsd; kept in the device's store), `start`, `stop`,
+`reset`, `post EVENT ARGS`, `observe on|off` (kept across reboots; a keyframe first), and deploy:
+
+```
+#FC deploy-begin SIZE            -> #FR ok SLOT CHUNK       (A or B: the slot that isn't running)
+#FC deploy-data OFFSET HEX       -> #FR ok DONE             (in order, at most CHUNK bytes)
+#FC deploy-end CRC32             -> #FR ok HASH | #FR err image|unbound|hash ...
+```
+
+The new image replaces the running one only if it loads, the board binds every extern
+it calls, and its hash (the CRC-32 the loader checks) is the one sent. Otherwise the old
+program carries on. Parameters the new program still has keep their values. There is
+one program per device, so there are no runner names, no lock-step `run`, and none of
+the `read`/`store` kinds: the board's externs are C functions.
 
 ## Decisions (from the review of the draft)
 

@@ -1,0 +1,5 @@
+description: FlowScript VM and device runtime (deploy, configure and watch scripts over the console)
+url: https://github.com/RubenNorgaard/flowscript
+license: MIT
+dependencies:
+  idf: ">=5.3"

@@ -16,11 +16,15 @@ all: fsrun fsd
 
 # the runner daemon (FSD.md): parameters up to the compiler's limit
 FSD_FLAGS = -DFS_MAX_PARAMS=64
-fsd: fsd.c flowscript.c flowscript.h
-	$(CC) $(CFLAGS) $(FSD_FLAGS) -Werror -o $@ fsd.c flowscript.c -lm
+fsd: fsd.c fs_text.c fs_text.h flowscript.c flowscript.h
+	$(CC) $(CFLAGS) $(FSD_FLAGS) -Werror -o $@ fsd.c fs_text.c flowscript.c -lm
 
-fsd-asan: fsd.c flowscript.c flowscript.h
-	$(CC) $(ASANFLAGS) $(FSD_FLAGS) -Werror -o $@ fsd.c flowscript.c -lm
+# the device runtime on a desktop (fsdev.c with the "sim" board): tests, trying scripts
+fsdev-sim: fsdev_sim.c fsdev.c fsdev.h fs_text.c fs_text.h flowscript.c flowscript.h
+	$(CC) $(ASANFLAGS) -Werror -o $@ fsdev_sim.c fsdev.c fs_text.c flowscript.c -lm
+
+fsd-asan: fsd.c fs_text.c fs_text.h flowscript.c flowscript.h
+	$(CC) $(ASANFLAGS) $(FSD_FLAGS) -Werror -o $@ fsd.c fs_text.c flowscript.c -lm
 
 fsrun: fsrun.c flowscript.c flowscript.h
 	$(CC) $(CFLAGS) -Werror -o $@ fsrun.c flowscript.c -lm

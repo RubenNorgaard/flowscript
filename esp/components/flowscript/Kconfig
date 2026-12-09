@@ -1,0 +1,32 @@
+menu "FlowScript"
+
+    config FLOWSCRIPT_BOARD_NAME
+        string "Board name (as `flowscript device boards` lists it)"
+        default "esp32c6-devkitc-1" if IDF_TARGET_ESP32C6
+        default "esp32c3-devkitm-1" if IDF_TARGET_ESP32C3
+        default "esp32s3-devkitc-1" if IDF_TARGET_ESP32S3
+        default "esp32"
+
+    config FLOWSCRIPT_LED_GPIO
+        int "GPIO of the WS2812 RGB LED (-1: none)"
+        default 8 if IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C3
+        default 48 if IDF_TARGET_ESP32S3
+        default -1
+
+    config FLOWSCRIPT_BUTTON_GPIO
+        int "GPIO of the BOOT button (event button)"
+        default 9 if IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C3
+        default 0
+
+    config FLOWSCRIPT_MAX_PARAMS
+        int "Most parameters a script may declare"
+        default 16
+
+    config FLOWSCRIPT_RTC_SNAPSHOT_BYTES
+        int "RTC memory for the deep-sleep snapshot"
+        default 4096
+        help
+            The program's snapshot is kept here across deep_sleep.  If it doesn't fit,
+            the program boots fresh after waking (a '#FN sleep-nosnapshot' line says so).
+
+endmenu

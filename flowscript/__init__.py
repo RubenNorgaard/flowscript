@@ -16,6 +16,7 @@ See https://github.com/RubenNorgaard/flowscript for the language (SPEC.md) and t
 from .api import compile, load, Machine, Replay, CompileError, Diagnostic, Fault, ParamError
 from .svg import to_svg
 from .hostprofile import HostProfile
+from .profiler import profile
 from .migrate import migrate
 from .bytecode import Program, disassemble, disassemble_text
 from .lexer import FlowError
@@ -32,8 +33,8 @@ __all__ = [
     "compile", "load", "Machine", "Replay", "Monitor", "to_svg", "HostProfile", "Program", "CompileError", "Diagnostic", "Fault",
     "ParamError",
     # tools
-    "migrate", "to_source", "to_mermaid", "size_report", "format_report", "disassemble", "disassemble_text",
+    "profile", "migrate", "to_source", "to_mermaid", "size_report", "format_report", "disassemble", "disassemble_text",
     # lower level
     "FlowError", "parse", "parse_expression", "expr_to_str", "compile_source", "compile_ast", "VM",
 ]
-__version__ = "0.8.0"
+__version__ = "0.9.0"

@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "flowscript.h"
+#include "fs_text.h"
 
 #define FSD_PROTOCOL 1
 #define MAX_LINE (16u << 20)          /* a request line (an image in hex fits) */
@@ -124,34 +125,17 @@ static void sb_value(sbuf *b, const fs_vm *vm, fs_value v)
     }
 }
 
-static int is_ws(int c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
-
-static int hexval(int c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 /* hex text -> bytes (malloc'd); -1 if invalid */
 static long unhex(const char *s, uint8_t **out)
 {
-    size_t n = strlen(s), i;
-    uint8_t *b;
-    if (n % 2)
-        return -1;
-    b = malloc(n / 2 + 1);
-    for (i = 0; i < n / 2; i++) {
-        int h = hexval((unsigned char)s[2 * i]), l = hexval((unsigned char)s[2 * i + 1]);
-        if (h < 0 || l < 0) {
-            free(b);
-            return -1;
-        }
-        b[i] = (uint8_t)(h * 16 + l);
-    }
-    *out = b;
-    return (long)(n / 2);
+    size_t cap = strlen(s) / 2 + 1;
+    uint8_t *b = malloc(cap);
+    long n = fst_unhex(s, b, cap);
+    if (n < 0)
+        free(b);
+    else
+        *out = b;
+    return n;
 }
 
 static void sb_hex(sbuf *b, const uint8_t *d, size_t n)
@@ -164,126 +148,6 @@ static void sb_hex(sbuf *b, const uint8_t *d, size_t n)
         b->p[b->n++] = H[d[i] & 15];
     }
     b->p[b->n] = 0;
-}
-
-/* runner.split_words: whitespace separated; a word starting with '"' runs to the closing
- * quote (backslash escapes).  No comments: '#' is an ordinary character here. */
-static int split_words(char *line, char **w, int max)
-{
-    int n = 0, i = 0, len = (int)strlen(line);
-    while (i < len) {
-        int j;
-        if (is_ws((unsigned char)line[i])) {
-            i++;
-            continue;
-        }
-        j = i;
-        if (line[i] == '"') {
-            j++;
-            while (j < len && line[j] != '"')
-                j += line[j] == '\\' ? 2 : 1;
-            j = j + 1 < len ? j + 1 : len;
-        }
-        while (j < len && !is_ws((unsigned char)line[j]))
-            j++;
-        if (n == max)
-            return -1;
-        w[n++] = line + i;
-        if (j < len)
-            line[j++] = 0;
-        i = j;
-    }
-    return n;
-}
-
-/* values.unquote -> bytes in out (NUL terminated); length or -1 */
-static int unquote(const char *text, char *out, int size)
-{
-    int n = (int)strlen(text), i, len = 0;
-    if (n < 2 || text[0] != '"' || text[n - 1] != '"')
-        return -1;
-    for (i = 1; i < n - 1;) {
-        int c = (unsigned char)text[i], v;
-        if (c == '\\') {
-            if (i + 1 >= n - 1)
-                return -1;
-            switch (text[i + 1]) {
-            case 'x':
-                if (i + 3 > n - 2 || hexval((unsigned char)text[i + 2]) < 0 || hexval((unsigned char)text[i + 3]) < 0)
-                    return -1;
-                v = hexval((unsigned char)text[i + 2]) * 16 + hexval((unsigned char)text[i + 3]);
-                i += 4;
-                break;
-            case 'n': v = '\n'; i += 2; break;
-            case 't': v = '\t'; i += 2; break;
-            case '"': v = '"'; i += 2; break;
-            case '\\': v = '\\'; i += 2; break;
-            default: return -1;
-            }
-        } else {
-            v = c;
-            i++;
-        }
-        if (len >= size - 1)
-            return -1;
-        out[len++] = (char)v;
-    }
-    out[len] = 0;
-    return len;
-}
-
-static int parse_i64(const char *s, int64_t *out)
-{
-    char *end;
-    long long v;
-    if (!*s)
-        return -1;
-    errno = 0;
-    v = strtoll(s, &end, 10);
-    if (errno || *end)
-        return -1;
-    *out = (int64_t)v;
-    return 0;
-}
-
-/* The text of a value of type t (as in scenarios and traces).  A str goes to buf.
- * Returns 0, or -1 if the text is not a value of that type. */
-static int parse_value(int t, const char *text, char *buf, int size, fs_value *out)
-{
-    switch (t) {
-    case FS_INT: {
-        int64_t v;
-        if (parse_i64(text, &v) || v < INT32_MIN || v > INT32_MAX)
-            return -1;
-        *out = fs_int((int32_t)v);
-        return 0;
-    }
-    case FS_FLOAT: {
-        double f;
-        if (fs_parse_float(text, strlen(text), &f))
-            return -1;
-        *out = fs_float(f);
-        return 0;
-    }
-    case FS_STR:
-        if (unquote(text, buf, size) < 0) {
-            if ((int)strlen(text) >= size)
-                return -1;
-            strcpy(buf, text);
-        }
-        *out = fs_cstr(buf);
-        return 0;
-    case FS_TIME: {
-        int64_t ms;
-        if (parse_i64(text, &ms) == 0 || fs_parse_time(text, strlen(text), &ms) == 0) {
-            *out = fs_time(ms);
-            return 0;
-        }
-        return -1;
-    }
-    default:
-        return -1;
-    }
 }
 
 static int64_t wall_ms(void)
@@ -391,6 +255,10 @@ typedef struct {
     int64_t at;
 } fault_rec;
 
+typedef struct {
+    uint64_t runs, instructions, max, faults;
+} hstat;
+
 typedef struct runner {
     char name[NAME_MAX_LEN + 1];
     fs_vm *vm;                  /* NULL: nothing deployed */
@@ -413,6 +281,10 @@ typedef struct runner {
     int sinks;                  /* SUB_* sinks set on the VM */
     uint8_t *last_snap;
     int last_snap_len;
+    hstat *hs;                  /* per handler (live profile) */
+    uint64_t *calls;            /* per extern */
+    int cur_h;                  /* handler running, -1 none */
+    uint64_t cur_n;             /* its instructions so far */
     struct runner *next;
 } runner;
 
@@ -694,7 +566,7 @@ static fs_value value_of(fs_vm *vm, int ret, const char *text, int *ok)
 {
     static char buf[1 << 16];
     fs_value v = fs_int(0);
-    *ok = parse_value(ret, text, buf, (int)sizeof buf, &v) == 0;
+    *ok = fst_parse_value(ret, text, buf, (int)sizeof buf, &v) == 0;
     (void)vm;
     return v;
 }
@@ -728,6 +600,7 @@ static fs_value on_extern(fs_vm *vm, const fs_value *a, int n, void *user)
     sbuf b = {0}, args = {0};
     fs_value v = fs_int(0);
     args_text(&args, vm, a, n);
+    r->calls[idx]++;
     switch (r->kind[idx]) {
     case K_ACTION:
         r->st_actions++;
@@ -882,11 +755,33 @@ static void on_record(fs_vm *vm, const uint8_t *d, int len, int end, void *user)
 }
 
 /* ---- running ------------------------------------------------------------------------------ */
+/* Run to idle, step by step: each instruction is counted for the handler running it. */
 static void drive(runner *r)
 {
     int64_t t0 = mono_us(), dt;
-    while (fs_run(r->vm, 100000) == 100000)
-        ;
+    for (;;) {
+        int st = fs_step(r->vm);
+        if (st == FS_IDLE)
+            break;
+        if (st == FS_DISPATCHED) {
+            if (r->vm->handler >= 0) {
+                r->cur_h = r->vm->handler;
+                r->cur_n = 0;
+            }
+            continue;
+        }
+        r->cur_n++;
+        if ((st == FS_DONE || st == FS_FAULT) && r->cur_h >= 0) {
+            hstat *h = &r->hs[r->cur_h];
+            h->runs++;
+            h->instructions += r->cur_n;
+            if (r->cur_n > h->max)
+                h->max = r->cur_n;
+            if (st == FS_FAULT)
+                h->faults++;
+            r->cur_h = -1;
+        }
+    }
     dt = mono_us() - t0;
     r->st_runs++;
     r->st_us += (uint64_t)dt;
@@ -940,6 +835,10 @@ static void update_sinks(runner *r, int keyframe)
 
 static void free_vm(runner *r)
 {
+    free(r->hs);
+    free(r->calls);
+    r->hs = NULL;
+    r->calls = NULL;
     free(r->vm);
     free(r->image);
     r->vm = NULL;
@@ -1047,6 +946,9 @@ static int install(runner *r, uint8_t *image, size_t len, char **kinds, int nk, 
     r->vm = vm;
     r->image = image;
     r->image_len = len;
+    r->hs = calloc(vm->n_handlers ? vm->n_handlers : 1, sizeof *r->hs);
+    r->calls = calloc(vm->n_externs ? vm->n_externs : 1, sizeof *r->calls);
+    r->cur_h = -1;
     memcpy(r->kind, kind, sizeof kind);
     return 0;
 fail:
@@ -1075,10 +977,10 @@ static void apply_params(runner *r, const char *text)
     for (line = strtok_r(copy, "\n", &save); line && n < 64; line = strtok_r(NULL, "\n", &save)) {
         char *w[3];
         int p;
-        if (split_words(line, w, 3) != 2)
+        if (fst_split_words(line, w, 3) != 2)
             continue;
         p = fs_param_id(r->vm, w[0]);
-        if (p < 0 || parse_value(fs_param_type(r->vm, p), w[1], bufs[n], (int)sizeof bufs[n], &vals[n]))
+        if (p < 0 || fst_parse_value(fs_param_type(r->vm, p), w[1], bufs[n], (int)sizeof bufs[n], &vals[n]))
             continue;
         ids[n++] = p;
     }
@@ -1366,7 +1268,7 @@ static void cmd_params(runner *r, char **w, int n, sbuf *out)
         int p = fs_param_id(r->vm, w[k]);
         if (p < 0)
             ERR("arg", "no parameter %s", w[k]);
-        if (parse_value(fs_param_type(r->vm, p), w[k + 1], bufs[m], (int)sizeof bufs[m], &vals[m]))
+        if (fst_parse_value(fs_param_type(r->vm, p), w[k + 1], bufs[m], (int)sizeof bufs[m], &vals[m]))
             ERR("arg", "%s: not a value of its type: %s", w[k], w[k + 1]);
         ids[m++] = p;
     }
@@ -1421,7 +1323,7 @@ static void cmd_post(char **w, int n, sbuf *out)
         if (n - 3 > argc)
             ERR("arg", "event %s takes %d argument(s)", w[2], argc);
         for (k = 0; k < n - 3; k++)
-            if (parse_value(fs_event_arg_type(r->vm, ev, k), w[3 + k], bufs[k], (int)sizeof bufs[k], &args[k]))
+            if (fst_parse_value(fs_event_arg_type(r->vm, ev, k), w[3 + k], bufs[k], (int)sizeof bufs[k], &args[k]))
                 ERR("arg", "argument %d of %s: not a value of its type: %s", k + 1, w[2], w[3 + k]);
         rc = fs_post(r->vm, ev, args, n - 3);
         r->st_posts++;
@@ -1460,7 +1362,7 @@ static void cmd_run(char **w, int n, sbuf *out)
     char buf[8];
     runner *r;
     int k, ran = 0;
-    if (n < 2 || parse_value(FS_TIME, w[1], buf, (int)sizeof buf, &t))
+    if (n < 2 || fst_parse_value(FS_TIME, w[1], buf, (int)sizeof buf, &t))
         ERR("arg", "run TIME [RUNNER...] (TIME: ms since 1970 or 2026-12-09T12:00:00Z)");
     for (r = runners; r; r = r->next) {
         if (!r->vm || !r->running || !r->lockstep)
@@ -1553,7 +1455,7 @@ static int sub_kind(const char *k)
 static void request(conn *c, char *line)
 {
     char *w[MAX_WORDS];
-    int n = split_words(line, w, MAX_WORDS);
+    int n = fst_split_words(line, w, MAX_WORDS);
     sbuf *out = &c->out;
     runner *r;
     if (n < 0)
@@ -1623,6 +1525,21 @@ static void request(conn *c, char *line)
                 char *sep = strchr(e->key, '\x1f');
                 sb_printf(out, "= %.*s(%s) %s\n", (int)(sep - e->key), e->key, sep + 1, e->val);
             }
+        sb_add(out, "ok\n");
+    } else if (!strcmp(w[0], "profile") && n == 2) {
+        int i;
+        for (i = 0; i < r->vm->n_handlers; i++) {
+            const uint8_t *h = r->vm->handlers_tab + 8 * i;     /* SPEC 8: state, event, ... */
+            unsigned st = (unsigned)(h[0] | h[1] << 8), ev = (unsigned)(h[2] | h[3] << 8);
+            sb_printf(out, "= handler %s %s %llu %llu %llu %llu\n",
+                      st == FS_NONE16 ? "*" : fs_state_name(r->vm, (int)st), fs_event_name(r->vm, (int)ev),
+                      (unsigned long long)r->hs[i].runs, (unsigned long long)r->hs[i].instructions,
+                      (unsigned long long)r->hs[i].max, (unsigned long long)r->hs[i].faults);
+        }
+        for (i = 0; i < r->vm->n_externs; i++)
+            sb_printf(out, "= extern %s %llu\n", fs_extern_name(r->vm, i), (unsigned long long)r->calls[i]);
+        sb_printf(out, "= budget %d\n= run_us %llu\n= max_run_us %llu\n", FS_BUDGET,
+                  (unsigned long long)r->st_us, (unsigned long long)r->st_max_us);
         sb_add(out, "ok\n");
     } else if (!strcmp(w[0], "snapshot") && n == 2) {
         save_snapshot(r, 1);

@@ -32,7 +32,9 @@ runs with many configurations. Older images are rejected (format version 5).
 The 0.7 tools keep format 5 and add **host profiles** (section 11): what a host offers
 scripts, written in FlowScript, so a script is checked against its host before it is
 deployed. 0.8 adds `fsd`, a daemon that runs many programs and binds their externs by the
-kinds a profile gives (FSD.md).
+kinds a profile gives (FSD.md). 0.9 adds profiles of recorded runs (`flowscript profile`)
+and the device runtime: one program on an ESP32 board, deployed and configured over its
+console (FSD.md section 7, esp/). None of these change the language or the image format.
 
 ---
 

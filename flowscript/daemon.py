@@ -326,6 +326,23 @@ class Client:
                 st["stats"][k] = int(v)
         return st
 
+    def profile(self, name):
+        """What the runner's handlers cost since it was deployed (or fsd started):
+        {"handlers": {"STATE.on EVENT": {"runs", "instructions", "max", "faults"}},
+        "externs": {name: calls}, "budget": instructions per handler run, "run_us", "max_run_us"}"""
+        self.request("profile " + name)
+        out = {"handlers": {}, "externs": {}}
+        for d in self.data:
+            w = d.split(" ")
+            if w[0] == "handler":
+                out["handlers"]["%s.on %s" % (w[1], w[2])] = dict(zip(("runs", "instructions", "max", "faults"),
+                                                                       map(int, w[3:7])))
+            elif w[0] == "extern":
+                out["externs"][w[1]] = int(w[2])
+            else:
+                out[w[0]] = int(w[1])
+        return out
+
     def source(self, name):
         """The source fsd keeps for the runner (None: deployed without it)."""
         self.request("source " + name)
@@ -406,6 +423,8 @@ CTL_HELP = """flowscript ctl [-s SOCKET] COMMAND ...    (SOCKET: $FSD_SOCKET or 
   set RUNNER|* NAME [ARG ...] = VALUE   the value a @read extern returns
   run TIME [RUNNER ...]                 lock-step: run the external-clock runners to TIME
   store RUNNER                          the runner's @store table
+  profile RUNNER                        per handler: runs, instructions (total, max), faults;
+                                        extern calls; time spent running the script
   tail RUNNER [observe|record|log]      follow a runner: observe/record print '#FS:' lines
                                         (flowscript ctl tail R | flowscript view app.fs)
   actions [RUNNER]                      print the actions of a runner (default: all) as they come

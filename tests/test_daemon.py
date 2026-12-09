@@ -423,5 +423,31 @@ class Watching(FsdTest):
         a.close()
 
 
+class Profiling(FsdTest):
+    def test_live_profile_matches_the_replayed_one(self):
+        self.deploy()
+        lines = []
+        self.c.start("m")
+        self.c.subscribe("m", "record", lines.append)
+        a = Adapter(self.d.sock)
+        a.set("*", "fair", value=5.0)
+        a.post("m", "fill", 1, 4.5)
+        for i in range(3):
+            a.post("m", "tick")
+            a.run(T0 + i * 700)
+        live = self.c.profile("m")
+        from flowscript.transport import decode_frame_line
+        rec = b"".join(decode_frame_line(x[4:].encode()) for x in lines)
+        offline = flowscript.profile(SRC, rec)
+        self.assertEqual(live["externs"]["fair"], offline.externs["fair"])
+        for name, h in offline.handlers.items():
+            self.assertEqual((live["handlers"][name]["runs"], live["handlers"][name]["instructions"],
+                              live["handlers"][name]["max"]), (h.runs, h.instructions, h.max_instructions), name)
+        self.assertEqual(live["handlers"]["busy.on t"]["runs"], 0)
+        self.assertGreater(live["handlers"]["idle.on tick"]["runs"], 0)
+        self.assertEqual(live["budget"], 10000)
+        a.close()
+
+
 if __name__ == "__main__":
     unittest.main()

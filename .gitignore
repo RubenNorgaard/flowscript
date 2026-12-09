@@ -14,3 +14,8 @@ dist/
 *.egg-info/
 c/fsd
 c/fsd-asan
+c/fsdev-sim
+esp/examples/*/build/
+esp/examples/*/sdkconfig
+esp/examples/*/sdkconfig.old
+esp/examples/*/dependencies.lock

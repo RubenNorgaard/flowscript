@@ -1,7 +1,8 @@
-include README.md SPEC.md LICENSE
+include README.md SPEC.md FSD.md LICENSE
 recursive-include flowscript/debugger/static *
 recursive-include flowscript/view/static *
-recursive-include examples *.fs *.scenario
+recursive-include flowscript/boards *.fsh
+recursive-include examples *.fs *.fsh *.scenario
 recursive-include tests *.py *.fs *.scenario
 include c/*.c c/*.h c/Makefile c/*.py
 global-exclude *.pyc __pycache__ *.fsb

@@ -150,8 +150,9 @@ class _Flow:
 
 # ------------------------------------------------------------------------------------- renderer
 class _Chart:
-    def __init__(self, ast, prefix, state=None):
+    def __init__(self, ast, prefix, state=None, heat=None):
         self.ast = ast
+        self.heat = heat
         self.p = prefix
         self.cur_state = state
         self.out = []
@@ -162,6 +163,14 @@ class _Chart:
 
     def marker(self, name):
         return "url(#%s-%s)" % (self.p, name)
+
+    def hits(self, key):
+        """A node's count in the heat map (None: no heat map)."""
+        return None if self.heat is None else self.heat.get(key, 0)
+
+    def badge(self, n, x, y):
+        if n is not None:
+            self.P('<text class="heat" x="%s" y="%s" text-anchor="end">\u00d7%d</text>' % (_f(x), _f(y), n))
 
     # --- gates ------------------------------------------------------------------------------
     def gate_tree(self, e, root=None):
@@ -272,8 +281,13 @@ class _Chart:
         r = w / 2 + (18 + nl["w"] if nl else 0)
         ids = _sub_ids(node) if ids is None else ids
 
+        n = self.hits(node["id"]) if kind != "note" else None
+        if n == 0:
+            cls = (cls + " cold").strip()
+
         def draw(cx, y):
             x0 = cx - w / 2
+            self.badge(n, cx + w / 2, y - 3)
             self.P('<g class="nd k-%s%s" data-ids="%s" data-line="%s"><title>%s</title>%s'
                    '<text x="%s" y="%s" text-anchor="middle">%s</text></g>'
                    % (kind, (" head" if head else "") + (" " + cls if cls else ""),
@@ -360,14 +374,15 @@ class _Chart:
         text = _clip(expr_to_str(cond), 30)
         return {"gt": None, "dw": max(80, _tw(text) + 46), "dh": 46, "text": text, "top": 0, "gw": 0}
 
-    def draw_diamond(self, cond, D, cx, y_top, extra_ids):
+    def draw_diamond(self, cond, D, cx, y_top, extra_ids, hits=None):
         y_mid, y_bot = y_top + D["dh"] / 2, y_top + D["dh"]
         ids = ([cond["id"]] if D["gt"] else _sub_ids(cond)) + list(extra_ids)
         hw = D["dw"] / 2
-        self.P('<g class="nd k-dec" data-ids="%s" data-line="%s"><title>%s</title>'
+        self.badge(hits, cx + hw, y_top + 4)
+        self.P('<g class="nd k-dec%s" data-ids="%s" data-line="%s"><title>%s</title>'
                '<path class="sh" d="M%s %s L%s %s L%s %s L%s %s Z"/>'
                '<text x="%s" y="%s" text-anchor="middle">%s</text></g>'
-               % (" ".join(map(str, ids)), cond.get("line", 0), _esc(expr_to_str(cond)),
+               % (" cold" if hits == 0 else "", " ".join(map(str, ids)), cond.get("line", 0), _esc(expr_to_str(cond)),
                   _f(cx), _f(y_top), _f(cx + hw), _f(y_mid), _f(cx), _f(y_bot), _f(cx - hw), _f(y_mid),
                   _f(cx), _f(y_mid + 4), _esc(D["text"])))
         if D["gt"]:
@@ -376,9 +391,11 @@ class _Chart:
                    % (_f(cx - hw - 14), _f(y_mid), _f(cx - hw), self.marker("arr")))
         return y_mid, y_bot
 
-    def yes_no(self, cx, hw, y_mid, y_bot):
-        self.P('<text class="lbl-yes" x="%s" y="%s">yes</text>' % (_f(cx + 5), _f(y_bot + 11)))
-        self.P('<text class="lbl-no" x="%s" y="%s">no</text>' % (_f(cx + hw + 5), _f(y_mid - 5)))
+    def yes_no(self, cx, hw, y_mid, y_bot, yes=None, no=None):
+        self.P('<text class="lbl-yes" x="%s" y="%s">yes%s</text>'
+               % (_f(cx + 5), _f(y_bot + 11), "" if yes is None else " %d" % yes))
+        self.P('<text class="lbl-no" x="%s" y="%s">no%s</text>'
+               % (_f(cx + hw + 5), _f(y_mid - 5), "" if no is None else " %d" % no))
 
     def decision(self, s, i):
         br = s["branches"][i]
@@ -404,7 +421,9 @@ class _Chart:
             y_top = y + D["top"]
             if D["top"]:
                 self.line(cx, y, y_top)
-            y_mid, y_bot = self.draw_diamond(br["cond"], D, cx, y_top, [s["id"]] if i == 0 else [])
+            evaluated = self.hits(s["id"]) if i == 0 else (
+                None if self.heat is None else self.heat.get("no:%d:%d" % (s["id"], i - 1)))
+            y_mid, y_bot = self.draw_diamond(br["cond"], D, cx, y_top, [s["id"]] if i == 0 else [], evaluated)
             merge = y + h
             Y.draw(cx, y_bot)
             if not Y.term:
@@ -414,7 +433,11 @@ class _Chart:
             if not N.term:
                 self.P('<path class="edge" d="M%s %s V%s H%s" marker-end="%s"/>'
                        % (_f(cx + xN), _f(y_mid + N.h), _f(merge), _f(cx + 1), self.marker("arr")))
-            self.yes_no(cx, hw, y_mid, y_bot)
+            if self.heat is None:
+                self.yes_no(cx, hw, y_mid, y_bot)
+            else:
+                self.yes_no(cx, hw, y_mid, y_bot, self.heat.get("yes:%d:%d" % (s["id"], i)),
+                            self.heat.get("no:%d:%d" % (s["id"], i)))
             if nl:
                 self.draw_note(nl, cx + r + 10, y_top, cx + hw, y_top + 6)
         return _Layout(l, r + (nl["w"] + 20 if nl else 0), h, draw, Y.term and N.term)
@@ -432,7 +455,7 @@ class _Chart:
         def draw(cx, y):
             y_top = y + entry + D["top"]
             self.arrow(cx, y, y_top)
-            y_mid, y_bot = self.draw_diamond(s["cond"], D, cx, y_top, [s["id"]])
+            y_mid, y_bot = self.draw_diamond(s["cond"], D, cx, y_top, [s["id"]], self.hits(s["id"]))
             B.draw(cx, y_bot)
             yb = y_bot + B.h
             if not B.term:
@@ -697,6 +720,9 @@ _RULES = """
 """
 
 
+_HEAT_RULES = ".fs-chart .heat{font-size:10px;font-weight:bold;fill:var(--fs-ev)}.fs-chart .cold{opacity:.4}"
+
+
 def _vars(theme):
     return ";".join("--fs-%s:%s" % (k, v) for k, v in THEMES[theme].items())
 
@@ -715,7 +741,7 @@ def _style(theme, cls):
 
 # ------------------------------------------------------------------------------------- entry point
 def to_svg(program, view="flow", *, state=None, theme="auto", width=None, id_prefix=None, title=None,
-           only=None, layout="row"):
+           only=None, layout="row", heat=None):
     """An SVG flowchart (``view="flow"``) or state diagram (``view="states"``) as a string.
 
     program:   FlowScript source text, a parsed AST (dict) or a ``Program`` from ``flowscript.compile``
@@ -731,6 +757,8 @@ def to_svg(program, view="flow", *, state=None, theme="auto", width=None, id_pre
                "func:NAME", "state:NAME" (one state box with its variables and handlers) or
                "on:STATE.EVENT" (one handler).  An unknown name raises ValueError.
     layout:    "row" (default): a section's pieces side by side; "column": stacked, for narrow pages.
+    heat:      counts from a run (``flowscript.profile(...).heat``): each node shows how often it ran
+               ("×N"), decisions their yes/no counts, and what never ran is dimmed.
     """
     ast = _ast_of(program)
     if view not in ("flow", "states"):
@@ -743,9 +771,10 @@ def to_svg(program, view="flow", *, state=None, theme="auto", width=None, id_pre
     if sel and view != "flow":
         raise ValueError("only= selects part of the flowchart: use it with view='flow'")
     if id_prefix is None:
-        key = repr((_strip(ast), view, state) + ((only, layout) if only or layout != "row" else ())).encode("utf-8")
+        key = repr((_strip(ast), view, state) + ((only, layout) if only or layout != "row" else ())
+                   + ((sorted(heat.items(), key=str),) if heat else ())).encode("utf-8")
         id_prefix = "fs" + hashlib.sha1(key).hexdigest()[:8]
-    chart = _Chart(ast, id_prefix, state)
+    chart = _Chart(ast, id_prefix, state, heat)
     W, H = chart.render_flow(sel, layout == "column") if view == "flow" else chart.render_states()
     cls = "fs-chart"
     label = title or ("flow " + ast["name"] if ast.get("name") else "FlowScript program")
@@ -757,7 +786,8 @@ def to_svg(program, view="flow", *, state=None, theme="auto", width=None, id_pre
             'orient="auto"><path class="arrow-head" d="M0 1 L10 5 L0 9 z"/></marker></defs>').format(p=id_prefix)
     return ('<svg xmlns="http://www.w3.org/2000/svg" class="%s" %s viewBox="0 0 %d %d" role="img" '
             'aria-label="%s" data-view="%s"><title>%s</title><style>%s</style>%s%s</svg>'
-            % (cls, size, W, H, _esc(label), view, _esc(label), _style(theme, cls), defs, "".join(chart.out)))
+            % (cls, size, W, H, _esc(label), view, _esc(label), _style(theme, cls) + (_HEAT_RULES if heat else ""),
+               defs, "".join(chart.out)))
 
 
 def _select(ast, only):

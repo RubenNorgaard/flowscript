@@ -265,6 +265,58 @@ for a in engine.run(now):                  # [Action(runner, name, args)]
     place(a)
 ```
 
+### Profiles and decision maps
+
+A recording holds a run's inputs, so replaying it step by step gives exact counts, with
+nothing added to the device or the daemon:
+
+```
+$ flowscript run examples/gps_tracker.fs examples/gps_tracker.scenario --record run.rec
+$ flowscript profile examples/gps_tracker.fs run.rec --svg heat.svg
+handler                              runs instructions      avg      max faults
+driving.on report                       5          125     25.0       33      0
+...
+largest run: 33 instructions, 0.3% of the budget (10000)
+decisions:
+  line 90: if speed > LIMIT  (5 times)
+      yes: speed > LIMIT                          3   60.0%
+      yes: speed > LIMIT / 2 xor not batte        2   40.0%
+      else                                        0    0.0%
+never ran: driving.on fix_timeout, theft.on no_fix, theft.on fix_timeout
+```
+
+* The report lists each handler's runs and instructions, with the headroom left in the
+  per-handler budget, and each function's calls.
+* It counts extern calls and shows how every `if`/`elif` chain decided.
+* It lists what never ran.
+* `--svg` draws the flowchart with each node's count, the yes/no counts on decisions,
+  and what never ran dimmed.
+
+From Python: `prof = flowscript.profile(source, recording)` and
+`flowscript.to_svg(source, heat=prof.heat)`. A recording can come from
+`Machine(record=)`, the C VM, a device's `#FS:` console lines, or
+`flowscript ctl tail R record`. `fsd` also keeps the same per-handler counts live for
+every runner: `flowscript ctl profile R`.
+
+### Scripts on an ESP32
+
+`esp/` holds an ESP-IDF component that runs one program on an ESP32-C6, -C3 or -S3
+dev kit. You can deploy, configure and watch it over the USB console, with no reflash:
+
+```
+flowscript device --port /dev/cu.usbmodem101 deploy app.fs --board esp32c6-devkitc-1
+flowscript device --port /dev/cu.usbmodem101 params period 250
+flowscript device --port /dev/cu.usbmodem101 status
+```
+
+The board offers `led`, `gpio_write`, `gpio_read`, `gpio_watch`, `adc_mv` and
+`deep_sleep` (the program sleeps and resumes with its state and timers), and the events
+`button`, `gpio` and `wake` (`flowscript/boards/esp32_devkit.fsh`). `deploy` checks the
+script against the board first. The device writes the new image to the slot that isn't
+running and switches only if the image loads and binds. Parameters survive reboots and
+deploys. `flowscript.device.Device` does the same from Python. `make -C c fsdev-sim` builds
+the same runtime for the desktop (`--sim DIR` instead of `--port`). See esp/README.md.
+
 ### Flowcharts as SVG
 
 ```python
@@ -548,7 +600,7 @@ firmware.
 
 ```
 SPEC.md                 language + bytecode specification (normative)
-FSD.md                  fsd, the runner daemon: protocol and behaviour
+FSD.md                  fsd, the runner daemon, and fsdev (devices): protocol and behaviour
 pyproject.toml          the Python package (pip install flowscript-vm)
 flowscript/             Python toolchain
   api.py                host API: compile(), load(), Machine, Replay
@@ -558,6 +610,9 @@ flowscript/             Python toolchain
   svg.py                SVG flowcharts and state diagrams (to_svg)
   hostprofile.py        host profiles and `flowscript check` (SPEC 11)
   daemon.py             the fsd client, adapter and `flowscript ctl` (FSD.md)
+  profiler.py           profiles and decision maps of a recorded run (flowscript profile)
+  device.py             deploy to / configure / watch a device (flowscript device)
+  boards/               host profiles of the supported boards
   lexer.py parser.py    source -> AST (= visual model, JSON)
   printer.py            AST -> canonical source
   compiler.py           AST -> bytecode + debug info
@@ -567,7 +622,9 @@ flowscript/             Python toolchain
   mermaid.py            Mermaid export
   debugger/             3-view web debugger (server + static UI)
   view/                 flowscript view: follow a device live, or a saved run (server + page)
-c/                      C VM (flowscript.c/.h), fsrun CLI, fsd daemon, Makefile
+c/                      C VM (flowscript.c/.h), fsrun CLI, fsd daemon, fsdev device
+                        runtime (+ fsdev-sim), Makefile
+esp/                    ESP-IDF component and example firmware (esp/README.md)
 examples/               example programs + scenarios; hosts/: host profiles
 tests/                  unit tests, round-trip tests, C/Python conformance, fuzzing
 ```

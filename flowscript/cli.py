@@ -31,6 +31,14 @@
                                         (cat /dev/ttyACM0 | flowscript view app.fs > run.log
                                         keeps a timestamped copy) or give a saved file
   ctl      [-s SOCKET] COMMAND ...      control fsd, the runner daemon (flowscript ctl help)
+  device   (--port P | --sim DIR) COMMAND ...
+                                        deploy to / configure / watch a device running the
+                                        FlowScript device runtime (flowscript device help)
+  profile  FILE.fs REC|- [--svg OUT.svg] [--only PART] [--json]
+                                        what a recorded run did: handlers by cost (runs,
+                                        instructions, budget headroom), extern calls, how
+                                        each decision went, what never ran; --svg draws
+                                        the flowchart with the counts
   mermaid  FILE.fs                      print a Mermaid flowchart
   migrate  FILE.fs [-w]                 rewrite a 0.1 program (any_state) for 0.2
   debug    FILE.fs [--port N]           start the 3-view web debugger
@@ -95,6 +103,9 @@ def main(argv=None):
     if argv and argv[0] == "ctl":               # its own argument parsing (flowscript ctl help)
         from .daemon import ctl_main
         return ctl_main(argv[1:])
+    if argv and argv[0] == "device":            # (flowscript device help)
+        from .device import device_main
+        return device_main(argv[1:])
     ap = argparse.ArgumentParser(prog="flowscript", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd")
@@ -145,6 +156,12 @@ def main(argv=None):
     p = sub.add_parser("migrate")
     p.add_argument("file")
     p.add_argument("-w", "--write", action="store_true")
+    p = sub.add_parser("profile")
+    p.add_argument("file")
+    p.add_argument("recording")
+    p.add_argument("--svg")
+    p.add_argument("--only", help="draw only this part (decls, funcs, func:NAME, state:NAME, on:STATE.EVENT)")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("mermaid")
     p.add_argument("file")
     p = sub.add_parser("debug")
@@ -298,6 +315,23 @@ def main(argv=None):
                     f.write(out)
             else:
                 sys.stdout.write(out)
+        elif args.cmd == "profile":
+            from .profiler import profile
+            from .api import compile as compile_program
+            with open(args.file) as f:
+                src = f.read()
+            prog = compile_program(src)
+            if args.recording == "-":
+                data = sys.stdin.buffer.read()
+            else:
+                with open(args.recording, "rb") as f:
+                    data = f.read()
+            prof = profile(prog, data)
+            sys.stdout.write(prof.to_json() + "\n" if args.json else prof.report())
+            if args.svg:
+                from .svg import to_svg
+                with open(args.svg, "w") as f:
+                    f.write(to_svg(prog, heat=prof.heat, only=args.only))
         elif args.cmd == "mermaid":
             from .mermaid import to_mermaid
             with open(args.file) as f:
