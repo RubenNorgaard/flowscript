@@ -11,13 +11,20 @@ flowscript/boards/*.fsh     what scripts may use on the boards (host profiles, S
 
 ## Boards
 
-| board               | LED (WS2812) | BOOT button | console          |
+| board               | LED (WS2812 unless noted) | BOOT button | console          |
 |---------------------|--------------|-------------|------------------|
 | esp32c6-devkitc-1   | GPIO 8       | GPIO 9      | USB-Serial-JTAG  |
 | esp32c3-devkitm-1   | GPIO 8       | GPIO 9      | USB-Serial-JTAG or UART0 |
 | esp32s3-devkitc-1   | GPIO 48      | GPIO 0      | USB-Serial-JTAG or UART0 |
+| xiao-esp32c6        | GPIO 15, plain, active low | GPIO 9 | USB-Serial-JTAG |
+| xiao-esp32c3        | none         | GPIO 9      | USB-Serial-JTAG  |
+| xiao-esp32s3        | GPIO 21, plain, active low | GPIO 0 | USB-Serial-JTAG |
 
-Pins are Kconfig options (`idf.py menuconfig` → FlowScript). Tested on an ESP32-C6-DevKitC-1
+On a board with a plain LED, `led(r, g, b)` turns it on if any colour is above 0. For the
+XIAO boards, build with their defaults:
+`idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.xiao" set-target esp32c6`.
+
+Pins are Kconfig options (`idf.py menuconfig` → FlowScript). Tested on a Seeed Studio XIAO ESP32C6
 (ESP-IDF 5.4: deploy, rollback, parameters, ADC/GPIO, observation, deep sleep and wake);
 the C3 build compiles; the S3 port is the same code but hasn't been built or run yet.
 

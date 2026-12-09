@@ -9,11 +9,15 @@ from ..hostprofile import HostProfile
 
 __all__ = ["BOARDS", "profile", "path"]
 
-# every supported board offers the same externs and events (pins differ: see esp/README.md)
+# every supported board offers the same externs and events (pins differ: see esp/README.md;
+# a XIAO's LED is single-colour: led(r, g, b) turns it on if any colour is above 0)
 BOARDS = {
     "esp32c6-devkitc-1": "esp32_devkit.fsh",
     "esp32c3-devkitm-1": "esp32_devkit.fsh",
     "esp32s3-devkitc-1": "esp32_devkit.fsh",
+    "xiao-esp32c6": "esp32_devkit.fsh",
+    "xiao-esp32c3": "esp32_devkit.fsh",
+    "xiao-esp32s3": "esp32_devkit.fsh",
     "sim": "esp32_devkit.fsh",
 }
 

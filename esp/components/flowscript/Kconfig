@@ -1,17 +1,50 @@
 menu "FlowScript"
 
+    choice FLOWSCRIPT_BOARD
+        prompt "Board"
+        default FLOWSCRIPT_BOARD_DEVKIT
+        help
+            Sets the defaults of the options below (LED and BOOT button pins, the board name).
+
+        config FLOWSCRIPT_BOARD_DEVKIT
+            bool "Espressif DevKit (C6-DevKitC-1, C3-DevKitM-1, S3-DevKitC-1)"
+        config FLOWSCRIPT_BOARD_XIAO
+            bool "Seeed Studio XIAO (ESP32C6, ESP32C3, ESP32S3)"
+        config FLOWSCRIPT_BOARD_OTHER
+            bool "Another board (set the pins below)"
+    endchoice
+
     config FLOWSCRIPT_BOARD_NAME
         string "Board name (as `flowscript device boards` lists it)"
-        default "esp32c6-devkitc-1" if IDF_TARGET_ESP32C6
-        default "esp32c3-devkitm-1" if IDF_TARGET_ESP32C3
-        default "esp32s3-devkitc-1" if IDF_TARGET_ESP32S3
+        default "esp32c6-devkitc-1" if FLOWSCRIPT_BOARD_DEVKIT && IDF_TARGET_ESP32C6
+        default "esp32c3-devkitm-1" if FLOWSCRIPT_BOARD_DEVKIT && IDF_TARGET_ESP32C3
+        default "esp32s3-devkitc-1" if FLOWSCRIPT_BOARD_DEVKIT && IDF_TARGET_ESP32S3
+        default "xiao-esp32c6" if FLOWSCRIPT_BOARD_XIAO && IDF_TARGET_ESP32C6
+        default "xiao-esp32c3" if FLOWSCRIPT_BOARD_XIAO && IDF_TARGET_ESP32C3
+        default "xiao-esp32s3" if FLOWSCRIPT_BOARD_XIAO && IDF_TARGET_ESP32S3
         default "esp32"
 
     config FLOWSCRIPT_LED_GPIO
-        int "GPIO of the WS2812 RGB LED (-1: none)"
+        int "GPIO of the LED (-1: none)"
+        default 15 if FLOWSCRIPT_BOARD_XIAO && IDF_TARGET_ESP32C6
+        default 21 if FLOWSCRIPT_BOARD_XIAO && IDF_TARGET_ESP32S3
+        default -1 if FLOWSCRIPT_BOARD_XIAO
         default 8 if IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C3
         default 48 if IDF_TARGET_ESP32S3
         default -1
+
+    config FLOWSCRIPT_LED_PLAIN
+        bool "The LED is a plain single-colour LED (not a WS2812 RGB LED)"
+        default y if FLOWSCRIPT_BOARD_XIAO
+        default n
+        help
+            led(r, g, b) then turns it on if any colour is above 0.
+
+    config FLOWSCRIPT_LED_ACTIVE_LOW
+        bool "The plain LED lights when its pin is low"
+        depends on FLOWSCRIPT_LED_PLAIN
+        default y if FLOWSCRIPT_BOARD_XIAO
+        default n
 
     config FLOWSCRIPT_BUTTON_GPIO
         int "GPIO of the BOOT button (event button)"

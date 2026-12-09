@@ -1,0 +1,3 @@
+# Seeed Studio XIAO ESP32C6 / C3 / S3:
+#   idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.xiao" set-target esp32c6
+CONFIG_FLOWSCRIPT_BOARD_XIAO=y

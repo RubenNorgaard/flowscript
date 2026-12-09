@@ -186,9 +186,19 @@ static long kv_get(const char *key, void *data, size_t cap, void *u)
 static rmt_channel_handle_t led_chan;
 static rmt_encoder_handle_t led_enc;
 
+#if CONFIG_FLOWSCRIPT_LED_ACTIVE_LOW
+#define LED_OFF_LEVEL 1
+#else
+#define LED_OFF_LEVEL 0
+#endif
+
 static void led_init(void)
 {
-#if CONFIG_FLOWSCRIPT_LED_GPIO >= 0
+#if CONFIG_FLOWSCRIPT_LED_GPIO >= 0 && CONFIG_FLOWSCRIPT_LED_PLAIN
+    gpio_reset_pin(CONFIG_FLOWSCRIPT_LED_GPIO);
+    gpio_set_direction(CONFIG_FLOWSCRIPT_LED_GPIO, GPIO_MODE_OUTPUT);
+    gpio_set_level(CONFIG_FLOWSCRIPT_LED_GPIO, LED_OFF_LEVEL);
+#elif CONFIG_FLOWSCRIPT_LED_GPIO >= 0
     rmt_tx_channel_config_t ch = {
         .gpio_num = CONFIG_FLOWSCRIPT_LED_GPIO,
         .clk_src = RMT_CLK_SRC_DEFAULT,
@@ -201,9 +211,15 @@ static void led_init(void)
         .bit1 = {.level0 = 1, .duration0 = 9, .level1 = 0, .duration1 = 3},
         .flags.msb_first = 1,
     };
-    if (rmt_new_tx_channel(&ch, &led_chan) != ESP_OK || rmt_new_bytes_encoder(&enc, &led_enc) != ESP_OK ||
-        rmt_enable(led_chan) != ESP_OK)
+    esp_err_t err = rmt_new_tx_channel(&ch, &led_chan);
+    if (err == ESP_OK)
+        err = rmt_new_bytes_encoder(&enc, &led_enc);
+    if (err == ESP_OK)
+        err = rmt_enable(led_chan);
+    if (err != ESP_OK) {
+        printf("#FN notice led-unavailable %s\n", esp_err_to_name(err));
         led_chan = NULL;
+    }
 #endif
 }
 
@@ -212,14 +228,23 @@ static int clamp255(int32_t v) { return v < 0 ? 0 : v > 255 ? 255 : (int)v; }
 static fs_value x_led(fs_vm *vm, const fs_value *a, int n, void *u)
 {
     (void)vm; (void)n; (void)u;
+#if CONFIG_FLOWSCRIPT_LED_GPIO >= 0 && CONFIG_FLOWSCRIPT_LED_PLAIN
+    {   /* a single-colour LED: on if any colour is above 0 */
+        int on = a[0].as.i > 0 || a[1].as.i > 0 || a[2].as.i > 0;
+        gpio_set_level(CONFIG_FLOWSCRIPT_LED_GPIO, on ? !LED_OFF_LEVEL : LED_OFF_LEVEL);
+    }
+#endif
     if (led_chan) {
         static uint8_t grb[3];
         rmt_transmit_config_t tx = {.loop_count = 0};
         grb[0] = (uint8_t)clamp255(a[1].as.i);
         grb[1] = (uint8_t)clamp255(a[0].as.i);
         grb[2] = (uint8_t)clamp255(a[2].as.i);
-        rmt_transmit(led_chan, led_enc, grb, sizeof grb, &tx);
-        rmt_tx_wait_all_done(led_chan, 50);
+        esp_err_t err = rmt_transmit(led_chan, led_enc, grb, sizeof grb, &tx);
+        if (err == ESP_OK)
+            err = rmt_tx_wait_all_done(led_chan, 50);
+        if (err != ESP_OK)
+            printf("#FN notice led-failed %s\n", esp_err_to_name(err));
     }
     return fs_int(0);
 }
