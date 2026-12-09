@@ -231,6 +231,40 @@ the host knows, `@action` hands a call to the host, `@pure` depends on its argum
 alone. Events a script raises itself (`raise_event`) need no host.
 `examples/hosts/tracker.fsh` is the profile of the tracker example.
 
+### Running many scripts: `fsd`
+
+`fsd` is a small C daemon that runs many programs at once on one Unix socket.
+* It keeps each runner's state across restarts, using snapshots.
+* It binds externs by their kind in the host profile: values pushed by adapters (`@read`),
+  calls pushed to them (`@action`), its own library (`@pure`), and a per-runner table
+  (`@store`).
+* It runs on wall time, or in lock-step with an engine.
+
+See [FSD.md](FSD.md).
+
+```
+make -C c fsd && c/fsd -d /var/lib/fsd -s /run/fsd/fsd.sock &
+export FSD_SOCKET=/run/fsd/fsd.sock
+flowscript ctl deploy trk examples/gps_tracker.fs --host examples/hosts/tracker.fsh --start
+flowscript ctl set '*' battery_mv = 3900
+flowscript ctl post trk ignition 1
+flowscript ctl status trk
+flowscript ctl tail trk | flowscript view examples/gps_tracker.fs    # follow it live
+```
+
+```python
+from flowscript.daemon import Client, Adapter
+client = Client()                          # $FSD_SOCKET
+client.deploy("m1", source, host=flowscript.HostProfile.load("shop.fsh"))
+client.clock("m1", "external")             # lock-step: time moves on run()
+client.start("m1")
+engine = Adapter()                         # receives every runner's actions
+engine.set("*", "fair", value=101.5)
+engine.post("*", "tick")
+for a in engine.run(now):                  # [Action(runner, name, args)]
+    place(a)
+```
+
 ### Flowcharts as SVG
 
 ```python
@@ -514,6 +548,7 @@ firmware.
 
 ```
 SPEC.md                 language + bytecode specification (normative)
+FSD.md                  fsd, the runner daemon: protocol and behaviour
 pyproject.toml          the Python package (pip install flowscript-vm)
 flowscript/             Python toolchain
   api.py                host API: compile(), load(), Machine, Replay
@@ -521,6 +556,8 @@ flowscript/             Python toolchain
   observe.py            monitor mode: observation streams, Monitor (SPEC 10.5)
   transport.py          recordings as '#FS:' text lines on a shared console (SPEC 10.4)
   svg.py                SVG flowcharts and state diagrams (to_svg)
+  hostprofile.py        host profiles and `flowscript check` (SPEC 11)
+  daemon.py             the fsd client, adapter and `flowscript ctl` (FSD.md)
   lexer.py parser.py    source -> AST (= visual model, JSON)
   printer.py            AST -> canonical source
   compiler.py           AST -> bytecode + debug info
@@ -530,8 +567,8 @@ flowscript/             Python toolchain
   mermaid.py            Mermaid export
   debugger/             3-view web debugger (server + static UI)
   view/                 flowscript view: follow a device live, or a saved run (server + page)
-c/                      C VM (flowscript.c/.h), fsrun CLI, Makefile
-examples/               example programs + scenarios
+c/                      C VM (flowscript.c/.h), fsrun CLI, fsd daemon, Makefile
+examples/               example programs + scenarios; hosts/: host profiles
 tests/                  unit tests, round-trip tests, C/Python conformance, fuzzing
 ```
 

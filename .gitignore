@@ -12,3 +12,5 @@ c/fsrun-notext
 build/
 dist/
 *.egg-info/
+c/fsd
+c/fsd-asan

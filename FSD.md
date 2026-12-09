@@ -1,0 +1,159 @@
+# fsd: the FlowScript runner daemon
+
+`fsd` runs many FlowScript programs ("runners") in one small C process, built on
+`c/flowscript.c`. Clients deploy, configure, start and watch runners. *Adapters* connect
+them to the world: they push values and events in and receive the scripts' actions. The
+daemon never compiles: clients compile and send images (`flowscript ctl`,
+`flowscript.daemon`).
+
+```
+make -C c fsd
+c/fsd -d /var/lib/fsd -s /run/fsd/fsd.sock [-t TICK_MS] [-n SNAPSHOT_SECS]
+
+flowscript ctl deploy maker app.fs --host bitmaker.fsh --start
+flowscript ctl params maker size 2.0
+flowscript ctl status maker
+flowscript ctl tail maker | flowscript view app.fs       # live, in the browser
+```
+
+200 runners of a trading script use about 7 MB, and a handler run costs a few
+microseconds (on an M-series Mac: 200 runners × 1000 ticks in 1.3 s CPU, all actions
+pushed to an adapter, against 10 s for the same work in Python `Machine`s).
+
+## 1. Transport and syntax
+
+* A Unix stream socket, mode 0660: whoever can open it controls the runners. For other
+  machines, forward it, e.g. `ssh -L /tmp/fsd.sock:/run/fsd/fsd.sock host`.
+* UTF-8 lines ending in `\n`, at most 16 MiB. Words are split on whitespace; a word starting
+  with `"` runs to its closing quote. Values are written by type, as in scenarios and
+  traces: `12`, `2.5`, `"a b\n"`, and times as `2026-12-09T12:00:00.000Z` or ms since 1970.
+* **Requests** are answered in order: zero or more data lines starting `= `, then
+  `ok [WORDS]` or `err CODE MESSAGE`.
+* **Pushed lines** start with `> RUNNER ` and may come before a reply. They are actions,
+  stream lines, logs, emits, faults and notices. A client that falls more than 8 MiB
+  behind loses pushed lines, never replies. When it catches up it gets
+  `> * notice dropped N`, and its observe/record streams get a keyframe to rejoin at.
+* Bytes (images, source) travel as hex in one word.
+
+## 2. Runners
+
+A runner has a name (`[A-Za-z0-9_.-]`, 1–64, not starting with `.`), an image, optionally
+its source (so viewers can name things), the kind of each extern, parameter values, a
+clock mode, and a run state: running or stopped.
+
+| request | reply / effect |
+|---|---|
+| `hello` | `ok fsd PROTOCOL N_RUNNERS` (protocol 1) |
+| `deploy R IMAGE_HEX [source=HEX] [NAME=KIND ...]` | `ok HASH running\|stopped`. The image must pass `fs_load` (`err image ...`). Kinds: section 3. A new runner is stopped. A running runner restarts with the new image: from its snapshot if the image is the same, from `boot` if not. Parameters keep their values where the name and type still fit. |
+| `start R` | `ok restored` (from its snapshot, if it belongs to this image) or `ok boot`; `ok running` if it already runs |
+| `stop R` | Runs to idle, snapshots, stops. |
+| `reset R` | `fs_reset`, then `fs_start`; the parameters keep their values. |
+| `remove R` | Stops R and deletes it and its files. |
+| `params R NAME VALUE ...` | One atomic change (`fs_set_params`). `ok`, or `err range NAME`, `err rule "MESSAGE"`, `err busy`, `err fault`, `err arg ...`. Allowed while stopped (configure before `start`). |
+| `clock R wall\|external` | `wall` (default): `now()` is UTC wall time and fsd runs the timers. `external`: lock-step, section 4. |
+| `list` | `= R running\|stopped STATE HASH PROGRAM` per runner |
+| `status R` | `= run`, `= clock`, `= image HASH PROGRAM`, `= state`, `= param NAME VALUE`, `= global I VALUE` (SPEC 10.5 order), `= extern NAME KIND`, `= fault CODE PC STATE MS` (the last 10), `= stat NAME N` (posts, actions, unattached, faults, unset, logs, runs, run_us, max_run_us) |
+| `source R` | `= HEX` (empty: deployed without source) |
+| `store R` | `= NAME(ARGS) VALUE` per entry of its store (section 3) |
+| `snapshot R` | Writes the snapshot now: `ok BYTES` |
+
+**Files.** `STATE_DIR/R/` holds `image.fsb`, `source.fs`, `kinds`, `params`, `clock`,
+`snapshot`, `store`, `rng` and `running` (a marker).
+* Snapshots are written on `stop`, `deploy` and SIGTERM/SIGINT, and every `-n` seconds
+  (default 10) when they changed. Every write goes to a temporary file and is renamed.
+* When fsd starts, every runner with the marker starts again, from its snapshot. Its
+  variables, state, timers, parameters, store and random generator are as they were.
+
+## 3. Externs
+
+Every extern of an image is bound when it is deployed, by its kind. The kinds come from
+the host profile (SPEC 11): `flowscript ctl deploy --host` and `Client.deploy(host=)`
+send them as `NAME=KIND`. Without a kind, an extern that returns a value is `read` and
+one that returns nothing is `action`.
+
+* **read**: the value comes from a table that adapters fill with
+  `set R|* NAME [ARG ...|*] = VALUE`.
+  * Arguments are matched by their canonical text. A lookup tries this runner with these
+    arguments, this runner with `*`, every runner (`*`) with these arguments, then `*`
+    with `*`.
+  * A value that isn't there makes the call fault, so the handler stops. fsd pushes
+    `> R notice unset NAME(ARGS)` and counts it in `stat unset`. The call returns a value
+    of the wrong type, so the fault is code 10.
+  * A missing price never reads as 0. Give defaults explicitly, e.g. `set * mem * = 0.0`.
+* **action**: the VM goes on at once. Each call is pushed to the connections attached to
+  the runner, in call order: `> R action NAME ARG ...`. Calls with nobody attached are
+  counted in `stat unattached`.
+* **pure**: computed by fsd. The library has `clamp(float x, float lo, float hi) -> float`
+  (hi wins when it is below lo) and `round_even(float) -> float` (halves to even). It
+  also has `random() -> float` in [0, 1) and `random_int(int lo, int hi) -> int`: a
+  xorshift generator per runner, seeded from the runner's name and kept with its
+  snapshot, so a runner's sequence is repeatable. A deploy naming any other `pure`
+  extern, or these with other types, is refused (`err pure`).
+* **store**: a per-runner table kept with the snapshot. `NAME(keys...) -> T` reads it,
+  and is the zero of T until set. `set_NAME(keys..., T value)` writes it, so a write is
+  read back at once with no round trip. Adapters see it with `store R`.
+
+There are no synchronous remote calls. A VM can't wait inside a handler, and a round
+trip per call would make every handler as slow as the network.
+
+## 4. Adapters and time
+
+* `attach R|*`: this connection receives R's (or every runner's) actions, emits
+  (`> R emit EVENT ARG ...`, from `raise_event`), faults (`> R fault CODE PC STATE`) and
+  notices. `detach` undoes it. Any connection may `set` and `post`.
+* `post R|* EVENT ARG ...`: queues an event for R, or for every running runner that
+  declares it (`*`). The reply is `ok N`, the number that took it. A free-running runner
+  then runs to idle. Built-in events (`boot`, `enter`, `exit`, `params`) can't be posted.
+* **Free-running** (`clock R wall`): `now()` is wall time, and fsd advances the timers
+  every `-t` ms (default 10).
+* **Lock-step** (`clock R external`): time moves only on `run T [R ...]`.
+  * The external-clock runners (or those named) advance their timers to T, expiry by
+    expiry: `now()` reads each expiry's time, and a periodic timer fires once per period.
+  * Then they run to idle, which handles the queued events. The reply is
+    `ok T N_RUNNERS`, and the actions taken come before it.
+  * A tick of a trading engine: `set` the prices, `post * tick`, `run T`. Read the actions,
+    then apply the engine's own risk checks and order manager to them.
+  * Backtests stay deterministic: `now()` is the engine's time, and `random` is seeded per
+    runner.
+  * To run timers before the tick's event, use `run T`, then `post`, then `run T` again.
+
+## 5. Watching
+
+* `subscribe R observe|record|log` (and `unsubscribe`).
+  * `observe` and `record` push `> R #FS:HEX` lines (SPEC 10.4) of the observation stream
+    (10.5) or of the recording (10.2), starting with a keyframe.
+  * `log` pushes `> R log LEVEL "MESSAGE"` for log statements, plus the runner's faults
+    and notices.
+* The VM's sinks are set only while someone subscribes, so unwatched runners pay nothing.
+* `flowscript ctl tail R` prints the `#FS:` lines: pipe them into
+  `flowscript view app.fs` or `flowscript replay`.
+* `Client.monitor(R)` returns a `flowscript.Monitor` fed from the stream, with names from
+  the source fsd keeps.
+
+## 6. Clients
+
+* `flowscript.daemon.Client(socket)` has a method for each request.
+  * `deploy(name, source | Program | image, host=, kinds=)` checks the host profile
+    before sending.
+  * `subscribe(name, kind, fn)`, `monitor(name)` and `pump(timeout)` handle what fsd
+    pushes.
+* `flowscript.daemon.Adapter(socket)` attaches to every runner. Its `set` and `post` are
+  the client's, and `run(t)` returns the actions the scripts took (`Action(runner,
+  name, args)`).
+* `flowscript ctl` is the same as a command line (`flowscript ctl help`).
+* Several servers means several daemons; a client connects to each and decides where
+  runners go.
+
+## Decisions (from the review of the draft)
+
+1. **`mem`/`set_mem`** became the `@store` kind. With `set_mem` as an asynchronous
+   action, `mem` would read the old value until the adapter's next update.
+2. **`@pure`** is a fixed library in fsd: bitmaker's `clamp`, `round_even` and a seeded
+   `random`/`random_int`. An unknown pure extern is refused at deploy, never guessed.
+3. **A missing `@read` value faults** instead of reading as zero: a price of 0 is a
+   dangerous default.
+4. **fsd went straight to C**, tested from Python (`tests/test_daemon.py` runs it under
+   ASan). There is no Python twin: its runtime behaviour is the C VM's, which the
+   conformance test already ties to the Python VM.
+5. **One build-time `FS_MAX_*` for all runners**, with parameters raised to the
+   compiler's 64. Images that need more are refused at deploy (`err image`).

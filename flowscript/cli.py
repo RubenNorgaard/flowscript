@@ -30,6 +30,7 @@
                                         logs, events, with a timeline.  Pipe its output in
                                         (cat /dev/ttyACM0 | flowscript view app.fs > run.log
                                         keeps a timestamped copy) or give a saved file
+  ctl      [-s SOCKET] COMMAND ...      control fsd, the runner daemon (flowscript ctl help)
   mermaid  FILE.fs                      print a Mermaid flowchart
   migrate  FILE.fs [-w]                 rewrite a 0.1 program (any_state) for 0.2
   debug    FILE.fs [--port N]           start the 3-view web debugger
@@ -90,6 +91,10 @@ def preset_lines(prog, settings):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "ctl":               # its own argument parsing (flowscript ctl help)
+        from .daemon import ctl_main
+        return ctl_main(argv[1:])
     ap = argparse.ArgumentParser(prog="flowscript", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd")

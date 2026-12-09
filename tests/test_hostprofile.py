@@ -68,6 +68,20 @@ class Profile(unittest.TestCase):
                 HostProfile(src)
             self.assertIn(why, str(cm.exception))
 
+    def test_store(self):
+        h = HostProfile("# @store\nextern mem(int i) -> float\n# @store\nextern set_mem(int i, float v)\n")
+        self.assertEqual(h.interface()["externs"], {"mem": "store", "set_mem": "store"})
+        for src, why in [
+            ("# @store\nextern mem(int i) -> float\n", "needs its setter @store set_mem(int i, float value)"),
+            ("# @store\nextern mem(int i) -> float\n# @store\nextern set_mem(int i, int v)\n",
+             "expected set_mem(int i, float value)"),
+            ("# @store\nextern set_mem(int i, float v)\n", "the getter returns its value"),
+            ("# @store\nextern mem(int i) -> float\nextern set_mem(int i, float v)\n", "needs its setter"),
+        ]:
+            with self.subTest(src=src), self.assertRaises(FlowError) as cm:
+                HostProfile(src)
+            self.assertIn(why, str(cm.exception))
+
     def test_email_like_text_is_not_a_tag(self):
         h = HostProfile("# ask ops@example.com\nextern f() -> int\n")
         self.assertEqual(h.externs["f"].kind, "read")

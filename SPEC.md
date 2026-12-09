@@ -31,7 +31,8 @@ a program, declared in the source with their defaults, ranges and rules, so one 
 runs with many configurations. Older images are rejected (format version 5).
 The 0.7 tools keep format 5 and add **host profiles** (section 11): what a host offers
 scripts, written in FlowScript, so a script is checked against its host before it is
-deployed.
+deployed. 0.8 adds `fsd`, a daemon that runs many programs and binds their externs by the
+kinds a profile gives (FSD.md).
 
 ---
 
@@ -1000,11 +1001,19 @@ event fill(int side, float price, float size_lots)
   * `@read`: returns a value the host knows, which a runner can answer from values the
     host has pushed to it.
   * `@action`: returns nothing; the call is handed to the host.
-  * `@pure`: computed from its arguments alone.
+  * `@pure`: computed by the runner itself, without the host (fsd: from its library).
+  * `@store`: a table the runner keeps with the script's snapshot. It comes as a pair:
+    the getter `NAME(keys...) -> T` and the setter `set_NAME(keys..., T value)`, both
+    tagged, e.g. `mem(int i) -> float` and `set_mem(int i, float v)`.
 
   Without a tag an extern that returns a value is `@read`, and one that returns nothing
-  is `@action`. An `@action` that returns a value, a `@read` or `@pure` that returns
-  nothing, an unknown tag, two tags, and a tag on an event are errors.
+  is `@action`. The following are errors:
+  * an `@action` that returns a value;
+  * a `@read` or `@pure` that returns nothing;
+  * a `@store` getter without its setter, or with types that don't match;
+  * an unknown tag, two tags, or a tag on an event.
+
+  `fsd`, the runner daemon, binds externs by these kinds (FSD.md).
 * The tags change nothing in a script. Scripts declare their externs and events as
   before, and the compiler doesn't read profiles.
 

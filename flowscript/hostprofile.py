@@ -17,7 +17,9 @@ a tag in it says how a host that runs scripts out of process provides the extern
 
 * ``@read``: returns a value the host knows (the daemon answers it from values the host pushes);
 * ``@action``: returns nothing; the call is handed to the host;
-* ``@pure``: computed from its arguments alone.
+* ``@pure``: computed from its arguments alone;
+* ``@store``: a pair ``NAME(keys...) -> T`` / ``set_NAME(keys..., T value)`` over a table the runner
+  keeps with the script (``mem(int i) -> float`` / ``set_mem(int i, float v)``).
 
 Without a tag an extern that returns a value is ``read`` and one that returns nothing ``action``.
 
@@ -35,7 +37,7 @@ from . import values as V
 
 __all__ = ["HostProfile", "Problem", "KINDS"]
 
-KINDS = ("read", "action", "pure")
+KINDS = ("read", "action", "pure", "store")
 _TAG = re.compile(r"(?<![\w@])@(\w+)\b")
 
 Extern = namedtuple("Extern", "name params returns kind doc line")     # params: [(type, name)]
@@ -106,12 +108,35 @@ class HostProfile:
                                 % (line, it["name"], " and ".join("@" + k for k in tags)))
             returns = it.get("returns")
             kind = tags[0] if tags else ("read" if returns else "action")
+            if kind == "store":
+                self.externs[it["name"]] = Extern(it["name"], params, returns, kind, doc, line)
+                continue
             if kind == "action" and returns:
                 raise FlowError("host profile: line %d: extern %s: an @action returns nothing" % (line, it["name"]))
             if kind != "action" and not returns:
                 raise FlowError("host profile: line %d: extern %s: a @%s extern returns a value"
                                 % (line, it["name"], kind))
             self.externs[it["name"]] = Extern(it["name"], params, returns, kind, doc, line)
+
+        self._check_stores()
+
+    def _check_stores(self):
+        """@store externs come in pairs: NAME(keys) -> T and set_NAME(keys, T)."""
+        stores = {n: e for n, e in self.externs.items() if e.kind == "store"}
+        for n, e in stores.items():
+            if n.startswith("set_") and n[4:] in stores:
+                continue                                    # a setter: checked with its getter
+            setter = stores.get("set_" + n)
+            where = "host profile: line %d: @store %s" % (e.line, n)
+            if not e.returns:
+                raise FlowError("%s: the getter returns its value (a setter is named set_NAME)" % where)
+            if setter is None:
+                raise FlowError("%s: needs its setter @store set_%s(%s)" % (
+                    where, n, ", ".join([t + " " + p for t, p in e.params] + [e.returns + " value"])))
+            if setter.returns or [t for t, _p in setter.params] != [t for t, _p in e.params] + [e.returns]:
+                raise FlowError("host profile: line %d: @store %s: expected %s" % (
+                    setter.line, _sig(setter.name, setter.params, setter.returns),
+                    _sig("set_" + n, e.params + [(e.returns, "value")])))
 
     @classmethod
     def load(cls, path):

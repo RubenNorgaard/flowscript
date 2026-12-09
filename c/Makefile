@@ -1,5 +1,5 @@
 # FlowScript C VM
-#   make          build ./fsrun
+#   make          build ./fsrun and ./fsd (the runner daemon)
 #   make asan     build ./fsrun-asan (AddressSanitizer + UBSan)
 #   make test     API unit test + conformance test against the Python VM
 #   make fuzz     run the bytecode fuzzer against ./fsrun-asan
@@ -12,7 +12,15 @@ ASANFLAGS = -std=c99 -Wall -Wextra -pedantic -O1 -g -ffp-contract=off -fno-omit-
             -fsanitize=address,undefined -fno-sanitize-recover=all
 PYTHON  ?= python3
 
-all: fsrun
+all: fsrun fsd
+
+# the runner daemon (FSD.md): parameters up to the compiler's limit
+FSD_FLAGS = -DFS_MAX_PARAMS=64
+fsd: fsd.c flowscript.c flowscript.h
+	$(CC) $(CFLAGS) $(FSD_FLAGS) -Werror -o $@ fsd.c flowscript.c -lm
+
+fsd-asan: fsd.c flowscript.c flowscript.h
+	$(CC) $(ASANFLAGS) $(FSD_FLAGS) -Werror -o $@ fsd.c flowscript.c -lm
 
 fsrun: fsrun.c flowscript.c flowscript.h
 	$(CC) $(CFLAGS) -Werror -o $@ fsrun.c flowscript.c -lm
