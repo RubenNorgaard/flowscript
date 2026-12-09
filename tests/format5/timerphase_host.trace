@@ -1,0 +1,24 @@
+timer every early 50
+state b
+call log("enter b",0)
+timer every beat 100
+timer stop early
+fire early ignored
+call log("b beat",1)
+state a
+call log("a beat",2)
+state b
+call log("enter b",2)
+timer start watchdog 150
+timer start watchdog 150
+call log("watchdog",2)
+state c
+call log("enter c",2)
+timer every beat 70
+call log("c beat",3)
+state b
+call log("enter b",3)
+timer every beat 100
+state a
+call log("a beat",4)
+global[0] = 4

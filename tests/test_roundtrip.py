@@ -29,13 +29,13 @@ initial state s1:
 
     g = (1 + 2) * 3 - -4
     g = 1 - (2 - 3)
-    g = not (g > 1 and h < 2) or g == 3 xor true
+    g = int(not (g > 1 and h < 2) or g == 3 xor true)
     g = ~g & 0b1010 ^ 5 % 2
     start tm every 30s
     start tm 2min
-    if g:
+    if g != 0:
       f(1, "str \\"q\\"")
-    elif h:
+    elif h != 0:
       # comment at end of block
       pass
     # comment directly above else stays in the elif body
@@ -70,7 +70,7 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("const K = -(3 + 4) * 2", out)
         self.assertIn("g = 1 - (2 - 3)", out)
         self.assertIn("start tm every 30s", out)
-        self.assertIn("    elif h:\n      # comment at end of block\n\n      # comment directly above else stays in the elif body\n\n      pass\n    else:", out)
+        self.assertIn("    elif h != 0:\n      # comment at end of block\n\n      # comment directly above else stays in the elif body\n\n      pass\n    else:", out)
         self.assertIn("      # note for the statement after the loop\n      g = 0", out)
         self.assertIn("state empty:\n  pass\n", out)
 

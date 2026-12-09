@@ -24,10 +24,10 @@ state main:
     sayi(find("hello", "ll"))
     sayi(find("hello", "z"))
     sayi(find("hello", ""))
-    sayi("abc" < "abd")
-    sayi("ab" < "abc")
-    sayi("b" > "abc")
-    sayi("x" == "x")
+    sayi(int("abc" < "abd"))
+    sayi(int("ab" < "abc"))
+    sayi(int("b" > "abc"))
+    sayi(int("x" == "x"))
     say(str(-7) + str(2.5) + str(time(2026, 11, 1)))
     say(name() + "?")
 
@@ -70,6 +70,6 @@ state main:
     sayi(int(text))
     show_float(text)
 
-func show_float(str t) -> int:
+func show_float(str t) -> bool:
   say(str(float(t)))
-  return 0
+  return false

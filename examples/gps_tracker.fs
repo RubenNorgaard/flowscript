@@ -4,14 +4,14 @@
 flow tracker version 3
 
 # --- host functions provided by the firmware ---
-extern gps_has_fix() -> int
+extern gps_has_fix() -> bool
 extern gps_speed() -> int
 extern battery_mv() -> int
 extern send_position(int reason)
 extern set_led(int pattern)
 
 # --- events raised by the firmware ---
-event ignition(int active)
+event ignition(bool active)
 event motion(int level)
 event button
 # --- events raised by the script itself ---
@@ -37,7 +37,7 @@ const REASON_THEFT = 3
 int reports = 0
 
 # Battery check is shared by every state
-func battery_ok() -> int:
+func battery_ok() -> bool:
   return battery_mv() >= LOW_BATTERY
 
 # 1 if the report went out (the caller counts it), 0 if there is no fix

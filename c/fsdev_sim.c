@@ -257,7 +257,7 @@ int main(int argc, char **argv)
             now_ms += ms;
             fsdev_tick(&dev, (int32_t)ms);
         } else if (!strncmp(w, "button ", 7)) {
-            fs_value v = fs_int(atoi(w + 7));
+            fs_value v = fs_bool(atoi(w + 7));
             fsdev_post(&dev, "button", &v, 1);
         } else if (!strncmp(w, "gpio ", 5)) {
             int pin = -1, level = 0;

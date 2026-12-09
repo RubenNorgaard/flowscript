@@ -13,7 +13,7 @@
 /* ---- opcodes (flowscript/bytecode.py) -------------------------------------- */
 enum {
     OP_NOP = 0x00, OP_PUSH = 0x01, OP_PUSH8 = 0x02, OP_PUSHS = 0x03, OP_POP = 0x04,
-    OP_DUP = 0x05, OP_PUSHF = 0x06, OP_PUSHT = 0x07,
+    OP_DUP = 0x05, OP_PUSHF = 0x06, OP_PUSHT = 0x07, OP_PUSHB = 0x08,
     OP_LOADG = 0x10, OP_STOREG = 0x11, OP_LOADL = 0x12, OP_STOREL = 0x13,
     OP_ADD = 0x20, OP_SUB = 0x21, OP_MUL = 0x22, OP_DIV = 0x23, OP_MOD = 0x24,
     OP_NEG = 0x25, OP_BAND = 0x26, OP_BOR = 0x27, OP_BXOR = 0x28, OP_BNOT = 0x29,
@@ -121,6 +121,7 @@ static fs_value zero_of(int type)
 #if FS_HAS_TIME
     case FS_TIME:  return fs_time(0);
 #endif
+    case FS_BOOL:  return fs_bool(0);
     default:       return fs_int(0);
     }
 }
@@ -147,8 +148,17 @@ static void sset(fs_vm *vm, int i, fs_value v) { vm->stypes[i] = v.type; vm->sta
 static fs_value qget(const fs_qentry *e, int j) { return cell_value(e->types[j], e->args[j]); }
 static void qset(fs_qentry *e, int j, fs_value v) { e->types[j] = v.type; e->args[j] = value_cell(v); }
 
-/* parameter type i (2 bits each) */
+/* parameter type i (2 bits each; format 6: a bool where bit i of mask is set) */
 static int ptype(uint32_t packed, int i) { return (int)((packed >> (2 * i)) & 3u); }
+static int ptype_m(uint32_t packed, uint32_t mask, int i)
+{
+    return (mask >> i) & 1u ? FS_BOOL : ptype(packed, i);
+}
+
+/* signature tables (format 5: no bool masks) */
+#define EXT(vm, i) ((vm)->externs_tab + (size_t)(vm)->ext_stride * (unsigned)(i))
+static uint32_t ext_mask(const fs_vm *vm, int i) { return vm->bools ? rd32(EXT(vm, i) + 8) : 0u; }
+static uint32_t ev_mask(const fs_vm *vm, int i) { return vm->bools ? vm->events_tab[6 * i + 3] : 0u; }
 
 /* ---- value rules (flowscript/values.py: same arithmetic, same text) ----------- */
 #if FS_HAS_FLOAT
@@ -709,8 +719,10 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
         return img ? FS_ERR_MAGIC : FS_ERR_ARG;
     if (memcmp(img, "FSB1", 4) != 0)
         return FS_ERR_MAGIC;
-    if (rd16(img + 4) != 5)
+    if (rd16(img + 4) != 5 && rd16(img + 4) != 6)
         return FS_ERR_VERSION;
+    vm->bools = rd16(img + 4) >= 6;
+    vm->ext_stride = vm->bools ? 12 : 8;
     if (len < 40)
         return FS_ERR_TRUNCATED;
     flags = rd16(img + 6);
@@ -757,7 +769,7 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
         return FS_ERR_TRUNCATED;
     if (!(vm->rules_tab = take(img, len, &off, (size_t)vm->n_rules * 2)))
         return FS_ERR_TRUNCATED;
-    if (!(vm->externs_tab = take(img, len, &off, (size_t)vm->n_externs * 8)))
+    if (!(vm->externs_tab = take(img, len, &off, (size_t)vm->n_externs * vm->ext_stride)))
         return FS_ERR_TRUNCATED;
     if (!(vm->events_tab = take(img, len, &off, (size_t)vm->n_events * 6)))
         return FS_ERR_TRUNCATED;
@@ -785,7 +797,7 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
 
     for (i = 0; i < vm->n_globals; i++) {
         const uint8_t *g = vm->globals_init + 9 * i;
-        if (g[0] > FS_TIME)
+        if (g[0] > FS_TIME && !(g[0] == FS_BOOL && vm->bools))
             return FS_ERR_INDEX;
         if (!type_built(g[0]))
             return FS_ERR_FEATURE;
@@ -796,8 +808,8 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
         p = vm->params_tab + 24 * i;
         if (rd16(p) >= ns || (rd16(p + 2) != FS_NONE16 && rd16(p + 2) >= ns))
             return FS_ERR_INDEX;
-        if ((p[4] & 1u) && vm->globals_init[9 * i] == FS_STR)    /* a str has no range */
-            return FS_ERR_INDEX;
+        if ((p[4] & 1u) && (vm->globals_init[9 * i] == FS_STR || vm->globals_init[9 * i] == FS_BOOL))
+            return FS_ERR_INDEX;                                 /* a str or bool has no range */
     }
     for (i = 0; i < vm->n_rules; i++)
         if (rd16(vm->rules_tab + 2 * i) >= ns)
@@ -805,13 +817,13 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
     if (vm->check != FS_NONE16 && vm->check >= vm->code_size)
         return FS_ERR_OFFSET;
     for (i = 0; i < vm->n_externs; i++) {
-        if (rd16(vm->externs_tab + 8 * i) >= ns)
+        const uint8_t *x = EXT(vm, i);
+        if (rd16(x) >= ns)
             return FS_ERR_INDEX;
-        if (vm->externs_tab[8 * i + 2] > 16 || vm->externs_tab[8 * i + 3] > FS_NONE_TYPE)
+        if (x[2] > 16 || (x[3] > FS_NONE_TYPE && !(x[3] == FS_BOOL && vm->bools)))
             return FS_ERR_LIMIT;
-        if (!types_built(rd32(vm->externs_tab + 8 * i + 4), vm->externs_tab[8 * i + 2], 0) ||
-            (vm->externs_tab[8 * i + 3] != FS_NONE_TYPE && !type_built(vm->externs_tab[8 * i + 3])) ||
-            (vm->externs_tab[8 * i + 3] == FS_STR && !FS_HAS_STR))
+        if (!types_built(rd32(x + 4), x[2], 0) ||
+            (x[3] != FS_NONE_TYPE && !type_built(x[3])) || (x[3] == FS_STR && !FS_HAS_STR))
             return FS_ERR_FEATURE;
     }
     for (i = 0; i < vm->n_events; i++) {
@@ -882,6 +894,7 @@ static void reset_vm(fs_vm *vm, int keep_params)
 #if FS_HAS_TIME
         case FS_TIME:  gset(vm, (int)i, fs_time(s64(u))); break;
 #endif
+        case FS_BOOL:  gset(vm, (int)i, fs_bool(u != 0)); break;
         default:       gset(vm, (int)i, fs_int(s32((uint32_t)u))); break;   /* fs_load checked the type */
         }
     }
@@ -969,7 +982,7 @@ int fs_state_id(const fs_vm *vm, const char *name)
 
 int fs_extern_id(const fs_vm *vm, const char *name)
 {
-    return vm ? find_name(vm, vm->externs_tab, 8, vm->n_externs, name) : -1;
+    return vm ? find_name(vm, vm->externs_tab, vm->ext_stride, vm->n_externs, name) : -1;
 }
 
 const char *fs_state_name(const fs_vm *vm, int idx)
@@ -990,7 +1003,7 @@ const char *fs_extern_name(const fs_vm *vm, int idx)
 {
     if (!vm || !vm->loaded || idx < 0 || idx >= vm->n_externs)
         return NULL;
-    return fs_string(vm, rd16(vm->externs_tab + 8 * idx), NULL);
+    return fs_string(vm, rd16(EXT(vm, idx)), NULL);
 }
 
 const char *fs_program_name(const fs_vm *vm)
@@ -1011,28 +1024,28 @@ int fs_extern_argc(const fs_vm *vm, int idx)
 {
     if (!vm || !vm->loaded || idx < 0 || idx >= vm->n_externs)
         return -1;
-    return vm->externs_tab[8 * idx + 2];
+    return EXT(vm, idx)[2];
 }
 
 int fs_event_arg_type(const fs_vm *vm, int idx, int arg)
 {
     if (fs_event_argc(vm, idx) <= arg || arg < 0)
         return -1;
-    return ptype(rd16(vm->events_tab + 6 * idx + 4), arg);
+    return ptype_m(rd16(vm->events_tab + 6 * idx + 4), ev_mask(vm, idx), arg);
 }
 
 int fs_extern_arg_type(const fs_vm *vm, int idx, int arg)
 {
     if (fs_extern_argc(vm, idx) <= arg || arg < 0)
         return -1;
-    return ptype(rd32(vm->externs_tab + 8 * idx + 4), arg);
+    return ptype_m(rd32(EXT(vm, idx) + 4), ext_mask(vm, idx), arg);
 }
 
 int fs_extern_ret(const fs_vm *vm, int idx)
 {
     if (!vm || !vm->loaded || idx < 0 || idx >= vm->n_externs)
         return -1;
-    return vm->externs_tab[8 * idx + 3];
+    return EXT(vm, idx)[3];
 }
 
 int fs_current_extern(const fs_vm *vm) { return vm ? vm->cur_extern : -1; }
@@ -1073,7 +1086,7 @@ int fs_bind(fs_vm *vm, const char *name, fs_extern_fn fn)
     if (!vm || !vm->loaded || !name)
         return FS_ERR_ARG;
     for (i = 0; i < vm->n_externs; i++) {
-        if (name_eq(vm, rd16(vm->externs_tab + 8 * i), name)) {
+        if (name_eq(vm, rd16(EXT(vm, i)), name)) {
             vm->bound[i] = fn;
             n++;
         }
@@ -1237,6 +1250,18 @@ static int host_value(fs_vm *vm, fs_value v, int t, fs_value *out)
     if (t == FS_STR && v.type == FS_CSTR)
         return alloc_str(vm, v.as.c, strlen(v.as.c), out);
 #endif
+    if (t == FS_BOOL && v.type == FS_INT) {       /* non-zero: true */
+        *out = fs_bool(v.as.i != 0);
+        return 0;
+    }
+    if (t == FS_INT && v.type == FS_BOOL) {
+        *out = fs_int(v.as.i != 0);
+        return 0;
+    }
+    if (t == FS_BOOL && v.type == FS_BOOL) {
+        *out = fs_bool(v.as.i != 0);
+        return 0;
+    }
     if (v.type != t)
         return FS_FAULT_TYPE;
     if (t == FS_STR && !str_valid(vm, v.as.s))
@@ -1253,6 +1278,7 @@ int fs_format(const fs_vm *vm, fs_value v, char *buf, int size)
         return 0;
     switch (v.type) {
     case FS_INT:   n = fmt_i64(v.as.i, tmp); break;
+    case FS_BOOL:  n = v.as.i ? 4 : 5; memcpy(tmp, v.as.i ? "true" : "false", (size_t)n + 1); break;
 #if FS_HAS_FLOAT
     case FS_FLOAT: n = fmt_float(v.as.f, tmp); break;
 #endif
@@ -1356,7 +1382,9 @@ static void out_zig(fs_out *o, int64_t v)
 /* a value of declared type t, without a type tag (frames) */
 static void out_value(fs_out *o, const fs_vm *vm, int t, fs_value v)
 {
-    if (t == FS_INT) {
+    if (t == FS_BOOL) {
+        out_byte(o, v.as.i ? 1u : 0u);
+    } else if (t == FS_INT) {
         out_zig(o, v.as.i);
 #if FS_HAS_FLOAT
     } else if (t == FS_FLOAT) {
@@ -1396,7 +1424,9 @@ static void out_snapshot(fs_out *o, const fs_vm *vm)
     for (i = 0; i < vm->n_globals; i++) {
         fs_value g = gget(vm, (int)i);
         out_byte(o, g.type);
-        if (g.type == FS_INT) {
+        if (g.type == FS_BOOL) {
+            out_byte(o, g.as.i ? 1u : 0u);
+        } else if (g.type == FS_INT) {
             out_le(o, (uint32_t)g.as.i, 4);
 #if FS_HAS_FLOAT
         } else if (g.type == FS_FLOAT) {
@@ -1486,7 +1516,13 @@ int fs_restore(fs_vm *vm, const uint8_t *d, size_t len)
             t = d[off++];
             if (t != vm->globals_init[9 * i])
                 return FS_ERR_INDEX;
-            if (t == FS_INT) {
+            if (t == FS_BOOL) {
+                if (off >= len)
+                    return FS_ERR_TRUNCATED;
+                if (pass)
+                    gset(vm, (int)i, fs_bool(d[off] != 0));
+                off++;
+            } else if (t == FS_INT) {
                 if (len - off < 4)
                     return FS_ERR_TRUNCATED;
                 if (pass)
@@ -1620,9 +1656,10 @@ static void out_payload(fs_out *o, const fs_vm *vm, const rec_frame *f)
     case TAG_POST: {
         int i, n = vm->events_tab[6 * f->event + 2];
         uint16_t types = rd16(vm->events_tab + 6 * f->event + 4);
+        uint32_t mask = ev_mask(vm, f->event);
         out_varint(o, (uint64_t)f->event);
         for (i = 0; i < n; i++)
-            out_value(o, vm, ptype(types, i), qget(f->entry, i));
+            out_value(o, vm, ptype_m(types, mask, i), qget(f->entry, i));
         break;
     }
     case TAG_POSTFAIL: out_varint(o, (uint64_t)f->code); break;
@@ -1639,14 +1676,14 @@ static void out_payload(fs_out *o, const fs_vm *vm, const rec_frame *f)
     case TAG_EXPIRED: case TAG_STEPS: out_varint(o, (uint64_t)f->num); break;
     case TAG_RESULT:
         out_varint(o, (uint64_t)f->ext);
-        out_value(o, vm, vm->externs_tab[8 * f->ext + 3], f->value);
+        out_value(o, vm, EXT(vm, f->ext)[3], f->value);
         break;
     case TAG_XFAULT:
         out_varint(o, (uint64_t)f->ext);
         out_byte(o, (unsigned)f->code);
         /* a str that was too long / didn't fit is kept (the replay can show it) */
         if ((f->code == FS_FAULT_STR_LONG || f->code == FS_FAULT_NO_STRINGS) &&
-            vm->externs_tab[8 * f->ext + 3] == FS_STR) {
+            EXT(vm, f->ext)[3] == FS_STR) {
 #if FS_HAS_STR
             if (f->value.type == FS_CSTR) {
                 size_t n = strlen(f->value.as.c);
@@ -1842,7 +1879,7 @@ static int post_event(fs_vm *vm, int event, const fs_value *args, int argc, int 
     for (i = 0; i < FS_MAX_EVENT_ARGS; i++)
         qset(e, i, fs_int(0));
     for (i = 0; i < n; i++) {
-        int t = ptype(types, i), err;
+        int t = ptype_m(types, ev_mask(vm, event), i), err;
         fs_value v = (args && i < argc) ? args[i] : zero_of(t), stored;
         err = host_value(vm, v, t, &stored);
         if (!err)
@@ -2159,11 +2196,11 @@ static void finish(fs_vm *vm)
 
 /* ---- monitor mode: the observation stream (SPEC 10.5, flowscript/observe.py) ------------- */
 #if FS_HAS_RECORD
-#define OBS_VERSION 1
+#define OBS_VERSION 2            /* 2: bool values; a refused call result is 6 (1: 5) */
 enum { OBS_START = 16, OBS_KEYFRAME, OBS_STATE, OBS_GLOBALS, OBS_HANDLER, OBS_LOG, OBS_EMIT,
        OBS_CALL, OBS_FAULT };
 #define OBS_RESULT_NONE    4
-#define OBS_RESULT_REFUSED 5
+#define OBS_RESULT_REFUSED 6
 
 typedef struct {
     int tag;
@@ -2268,7 +2305,7 @@ static void obs_payload(fs_out *o, const fs_vm *vm, const obs_frame *f)
         for (i = 0; i < f->n; i++)
             out_tagged(o, vm, f->vals[i]);
         if (f->tag == OBS_CALL) {
-            int ret = vm->externs_tab[8 * f->idx + 3];
+            int ret = EXT(vm, f->idx)[3];
             if (f->code) {
                 out_byte(o, OBS_RESULT_REFUSED);
                 out_varint(o, (uint64_t)f->code);
@@ -2361,7 +2398,7 @@ static int obs_same(const fs_vm *vm, fs_value a, fs_value b)
     if (a.type != b.type)
         return 0;
     switch (a.type) {
-    case FS_INT: return a.as.i == b.as.i;
+    case FS_INT: case FS_BOOL: return a.as.i == b.as.i;
 #if FS_HAS_FLOAT
     case FS_FLOAT: return memcmp(&a.as.f, &b.as.f, sizeof(double)) == 0;
 #endif
@@ -2459,6 +2496,14 @@ void fs_set_observe_sink(fs_vm *vm, fs_record_fn fn) { (void)vm; (void)fn; }
                        if (vm->sp >= FS_STACK_SIZE) (v) = 0; \
                        else if (vm->stypes[vm->sp] != FS_INT) FAULT(FS_FAULT_TYPE); \
                        else (v) = vm->stack[vm->sp].i; } while (0)
+/* a condition: a bool, or an int (non-zero: true) */
+#define POPTRUTH(v) do { if (vm->sp <= 0) FAULT(FS_FAULT_STACK_UNDERFLOW); vm->sp--; \
+                       if (vm->sp >= FS_STACK_SIZE) (v) = 0; \
+                       else if (vm->stypes[vm->sp] != FS_INT && vm->stypes[vm->sp] != FS_BOOL) FAULT(FS_FAULT_TYPE); \
+                       else (v) = vm->stack[vm->sp].i; } while (0)
+
+/* the result of a comparison or logic operator: a bool (format 5: int 0/1) */
+static fs_value truth(const fs_vm *vm, int32_t b) { return vm->bools ? fs_bool(b != 0) : fs_int(b != 0); }
 
 /* externs take at most 16 arguments (fs_load), built-ins 6, events FS_MAX_EVENT_ARGS */
 #define MAX_CALL_ARGS (FS_MAX_EVENT_ARGS > 16 ? FS_MAX_EVENT_ARGS : 16)
@@ -2476,11 +2521,11 @@ static const fs_value *arg_view(fs_vm *vm, int n, fs_value *tmp)
     return tmp;
 }
 
-static int check_types(const fs_value *args, int n, uint32_t types)
+static int check_types(const fs_value *args, int n, uint32_t types, uint32_t mask)
 {
     int i;
     for (i = 0; i < n; i++)
-        if (args[i].type != ptype(types, i))
+        if (args[i].type != ptype_m(types, mask, i))
             return FS_FAULT_TYPE;
     return 0;
 }
@@ -2541,6 +2586,10 @@ static int binop(fs_vm *vm, uint8_t op, fs_value a, fs_value b, fs_value *r)
         return FS_FAULT_BAD_OPCODE;      /* left out of this build (FS_NO_STR) */
     if (op == OP_CONCAT && !(a.type == FS_STR && b.type == FS_STR))
         return FS_FAULT_TYPE;            /* strings are joined by CONCAT, numbers by ADD */
+    if (a.type == FS_BOOL && b.type == FS_BOOL && (op == OP_EQ || op == OP_NE)) {
+        *r = fs_int((a.as.i == b.as.i) == (op == OP_EQ));
+        return 0;
+    }
     if (a.type == FS_INT && b.type == FS_INT) {
         int32_t v;
         int err = int_binop(op, a.as.i, b.as.i, &v);
@@ -2633,17 +2682,23 @@ static int binop(fs_vm *vm, uint8_t op, fs_value a, fs_value b, fs_value *r)
 static const char *const BUILTIN_PARAMS[] = {
     "I", "S", "T", "F", "S", "I", "F", "T", "S", "III", "IIIIII", "", "T",
     "T", "T", "T", "T", "T", "T", "T", "T", "S", "SII", "SS", "I", "F",
-    "II", "II", "FF", "FF", "F", "F", "F", "F", "F", "F", "FF"
+    "II", "II", "FF", "FF", "F", "F", "F", "F", "F", "F", "FF",
+    "B", "B"                                                    /* int(bool), str(bool) */
 };
 #define N_BUILTINS ((unsigned)(sizeof(BUILTIN_PARAMS) / sizeof(BUILTIN_PARAMS[0])))
 
-static uint32_t builtin_types(unsigned id, int *argc)
+static uint32_t builtin_types(unsigned id, int *argc, uint32_t *mask)
 {
     const char *p = BUILTIN_PARAMS[id];
     uint32_t t = 0;
     int i;
-    for (i = 0; p[i]; i++)
-        t |= (uint32_t)(p[i] == 'I' ? FS_INT : p[i] == 'F' ? FS_FLOAT : p[i] == 'S' ? FS_STR : FS_TIME) << (2 * i);
+    *mask = 0;
+    for (i = 0; p[i]; i++) {
+        if (p[i] == 'B')
+            *mask |= 1u << i;
+        else
+            t |= (uint32_t)(p[i] == 'I' ? FS_INT : p[i] == 'F' ? FS_FLOAT : p[i] == 'S' ? FS_STR : FS_TIME) << (2 * i);
+    }
     *argc = i;
     return t;
 }
@@ -2689,6 +2744,7 @@ static int builtin(fs_vm *vm, unsigned id, const fs_value *a, fs_value *r)
         return 0;
     }
 #endif /* FS_HAS_FLOAT */
+    case 37: *r = fs_int(a[0].as.i != 0); return 0;       /* int(bool) */
     case 4: {
         int32_t v;
         const char *p = sbytes(vm, a[0], &n);
@@ -2699,6 +2755,7 @@ static int builtin(fs_vm *vm, unsigned id, const fs_value *a, fs_value *r)
     }
 #if FS_HAS_STR
     case 5: n = fmt_i64(a[0].as.i, tmp); return new_text(vm, tmp, n, r);
+    case 38: return a[0].as.i ? new_text(vm, "true", 4, r) : new_text(vm, "false", 5, r);
 #if FS_HAS_FLOAT && FS_HAS_TEXT
     case 6: n = fmt_float(a[0].as.f, tmp); return new_text(vm, tmp, n, r);
 #endif
@@ -2794,7 +2851,7 @@ static int builtin(fs_vm *vm, unsigned id, const fs_value *a, fs_value *r)
 /* Instruction length (opcode and operand) by opcode; 0 = no such opcode. */
 static const uint8_t OP_LEN[OP_LOGE + 1] = {
     [OP_NOP] = 1, [OP_PUSH] = 5, [OP_PUSH8] = 2, [OP_PUSHS] = 3, [OP_POP] = 1, [OP_DUP] = 1,
-    [OP_PUSHF] = 9, [OP_PUSHT] = 9,
+    [OP_PUSHF] = 9, [OP_PUSHT] = 9, [OP_PUSHB] = 2,
     [OP_LOADG] = 3, [OP_STOREG] = 3, [OP_LOADL] = 2, [OP_STOREL] = 2,
     [OP_ADD] = 1, [OP_SUB] = 1, [OP_MUL] = 1, [OP_DIV] = 1, [OP_MOD] = 1, [OP_NEG] = 1,
     [OP_BAND] = 1, [OP_BOR] = 1, [OP_BXOR] = 1, [OP_BNOT] = 1, [OP_SHL] = 1, [OP_SHR] = 1,
@@ -2860,6 +2917,9 @@ next:
         break;
     case OP_PUSH8:
         PUSH(fs_int(arg < 0x80 ? (int32_t)arg : (int32_t)arg - 256));
+        break;
+    case OP_PUSHB:
+        PUSH(fs_bool(arg != 0));
         break;
     case OP_PUSHF:
 #if FS_HAS_FLOAT
@@ -2949,12 +3009,14 @@ next:
             if ((err = int_binop(op, vm->stack[vm->sp - 2].i, vm->stack[vm->sp - 1].i, &iv)) != 0)
                 FAULT(err);
             vm->sp--;
-            sset(vm, vm->sp - 1, fs_int(iv));
+            sset(vm, vm->sp - 1, op >= OP_EQ && op <= OP_GE ? truth(vm, iv) : fs_int(iv));
             break;
         }
         /* the operands stay on the stack (string roots) until the result exists */
         if ((err = binop(vm, op, SLOT(vm->sp - 2), SLOT(vm->sp - 1), &r)) != 0)
             FAULT(err);
+        if (op >= OP_EQ && op <= OP_GE)
+            r = truth(vm, r.as.i);
         vm->sp -= 2;
         PUSH(r);
         break;
@@ -2974,23 +3036,23 @@ next:
         PUSH(fs_int(s32(~(uint32_t)iv)));
         break;
     case OP_NOT:
-        POPINT(iv);
-        PUSH(fs_int(iv == 0));
+        POPTRUTH(iv);
+        PUSH(truth(vm, iv == 0));
         break;
     case OP_BOOL:
-        POPINT(iv);
-        PUSH(fs_int(iv != 0));
+        POPTRUTH(iv);
+        PUSH(truth(vm, iv != 0));
         break;
     case OP_JMP:
         vm->pc = (int32_t)arg;   /* an out-of-range target faults on the next step */
         break;
     case OP_JZ:
-        POPINT(iv);
+        POPTRUTH(iv);
         if (iv == 0)
             vm->pc = (int32_t)arg;
         break;
     case OP_JNZ:
-        POPINT(iv);
+        POPTRUTH(iv);
         if (iv != 0)
             vm->pc = (int32_t)arg;
         break;
@@ -3065,7 +3127,7 @@ next:
         fs_extern_fn fn;
         if (arg >= vm->n_externs)
             FAULT(FS_FAULT_BAD_OPCODE);
-        x = vm->externs_tab + 8 * arg;
+        x = EXT(vm, arg);
         xargc = x[2];
         ret = x[3];
         if (vm->sp < xargc)
@@ -3073,7 +3135,7 @@ next:
         args = arg_view(vm, xargc, tmp);
         if (!args)                   /* only reachable with virtual slots */
             FAULT(FS_FAULT_STACK_OVERFLOW);
-        if ((err = check_types(args, xargc, rd32(x + 4))) != 0)
+        if ((err = check_types(args, xargc, rd32(x + 4), ext_mask(vm, (int)arg))) != 0)
             FAULT(err);
         fn = vm->bound[arg];
         if (!fn)
@@ -3117,16 +3179,16 @@ next:
         fs_value tmp[MAX_CALL_ARGS];
         const fs_value *args;
         int bargc;
-        uint32_t types;
+        uint32_t types, bmask;
         if (arg >= N_BUILTINS)
             FAULT(FS_FAULT_BAD_OPCODE);
-        types = builtin_types(arg, &bargc);
+        types = builtin_types(arg, &bargc, &bmask);
         if (vm->sp < bargc)
             FAULT(FS_FAULT_STACK_UNDERFLOW);
         args = arg_view(vm, bargc, tmp);
         if (!args)
             FAULT(FS_FAULT_STACK_OVERFLOW);
-        if ((err = check_types(args, bargc, types)) != 0)
+        if ((err = check_types(args, bargc, types, bmask)) != 0)
             FAULT(err);
         if ((err = builtin(vm, arg, args, &r)) != 0)
             FAULT(err);
@@ -3153,7 +3215,7 @@ next:
         args = arg_view(vm, eargc, tmp);
         if (!args)
             FAULT(FS_FAULT_STACK_OVERFLOW);
-        if ((err = check_types(args, eargc, rd16(vm->events_tab + 6 * arg + 4))) != 0)
+        if ((err = check_types(args, eargc, rd16(vm->events_tab + 6 * arg + 4), ev_mask(vm, (int)arg))) != 0)
             FAULT(err);
         for (i = 0; i < eargc; i++)
             copy[i] = args[i];    /* the callback may not see stack slots change */
@@ -3337,6 +3399,7 @@ static fs_value image_value(int t, uint64_t u)
 #if FS_HAS_TIME
     case FS_TIME:  return fs_time(s64(u));
 #endif
+    case FS_BOOL:  return fs_bool(u != 0);
     default:       return fs_int(s32((uint32_t)u));
     }
 }

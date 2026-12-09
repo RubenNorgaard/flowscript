@@ -18,16 +18,17 @@ them, and nothing needs to run.
 import struct
 
 from . import values as V
-from .values import INT, FLOAT, STR, TIME, NONE_TYPE, Str, Time
+from .values import INT, FLOAT, STR, TIME, BOOL, NONE_TYPE, Str, Time
 from .record import Reader, frame, varint, zigzag, enc_value, dec_value
 
 __all__ = ["Monitor", "MonitorError", "OBS_TAGS", "is_observation"]
 
-OBS_VERSION = 1
+OBS_VERSION = 2          # 2: bool values (type 5); a refused call result is 6 (it was 5)
 OSTART, OKEYFRAME, OSTATE, OGLOBALS, OHANDLER, OLOG, OEMIT, OCALL, OFAULT = range(16, 25)
 OBS_TAGS = {OSTART: "start", OKEYFRAME: "keyframe", OSTATE: "state", OGLOBALS: "globals",
             OHANDLER: "handler", OLOG: "log", OEMIT: "emit", OCALL: "call", OFAULT: "fault"}
-RESULT_NONE, RESULT_REFUSED = 4, 5      # an OCALL's result byte besides the type codes
+RESULT_NONE, RESULT_REFUSED = 4, 6      # an OCALL's result byte besides the type codes
+VALUE_TYPES = (INT, FLOAT, STR, TIME, BOOL)
 
 
 def text(b):
@@ -162,7 +163,7 @@ def _value(t, r):
 
 def _tagged(r):
     t = r.byte()
-    if t > TIME:
+    if t not in VALUE_TYPES:
         raise MonitorError("bad value type %d" % t)
     return _value(t, r)
 
@@ -187,6 +188,7 @@ class Monitor:
                  on_event=None, on_call=None, on_fault=None, on_start=None, raw=False):
         from .api import _to_py
         self.program = program
+        self.stream_version, self.refused_code = OBS_VERSION, RESULT_REFUSED
         self._py = (lambda v: v) if raw else _to_py
         self.cb = dict(state=on_state, globals=on_globals, handler=on_handler, log=on_log,
                        event=on_event, call=on_call, fault=on_fault, start=on_start)
@@ -267,10 +269,10 @@ class Monitor:
                 rt = r.byte()
                 if rt == RESULT_NONE:
                     result = None
-                elif rt == RESULT_REFUSED:
+                elif rt == self.refused_code:
                     code = r.varint()
                     result = Refused(code, Str(_text(r)) if r.pos < len(payload) else None)
-                elif rt <= TIME:
+                elif rt in VALUE_TYPES and (rt != BOOL or self.stream_version >= 2):
                     result = _value(rt, r)
                 else:
                     raise MonitorError("bad call result type %d" % rt)
@@ -292,14 +294,16 @@ class Monitor:
 
     def _header(self, r, tag):
         version = r.byte()
-        if version != OBS_VERSION:
-            raise MonitorError("observation stream version %d (this reader knows %d)" % (version, OBS_VERSION))
+        if not 1 <= version <= OBS_VERSION:
+            raise MonitorError("observation stream version %d (this reader knows 1..%d)" % (version, OBS_VERSION))
+        self.stream_version = version
+        self.refused_code = 5 if version == 1 else RESULT_REFUSED
         self.name = _text(r).decode("utf-8", "replace") or None
         self.version = r.varint()
         self.image_hash = r.unpack("I")
         n = r.varint()
         types = list(r.take(n))
-        if any(t > TIME for t in types):
+        if any(t not in VALUE_TYPES for t in types):
             raise MonitorError("bad global type")
         state = _text(r).decode("utf-8", "replace") or None
         raw = [_value(t, r) for t in types]

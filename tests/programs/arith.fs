@@ -22,8 +22,8 @@ int last = 0
 
 state main:
   on calc(a, b):
-    raise_event out(a + b, a - b, a * b, a & b, a | b, a ^ b, a == b, a < b)
-    raise_event out(a <= b, a > b, a >= b, a != b, -a, ~b, a + 1, b - 1)
+    raise_event out(a + b, a - b, a * b, a & b, a | b, a ^ b, int(a == b), int(a < b))
+    raise_event out(int(a <= b), int(a > b), int(a >= b), int(a != b), -a, ~b, a + 1, b - 1)
 
   on divmod(a, b):
     last = 1
@@ -37,4 +37,4 @@ state main:
     raise_event out(a << b, a >> b, a << 31, a >> 31, a << 32, a >> 32, a << -1, a >> -1)
 
   on unary(a):
-    raise_event out(-a, ~a, not a, a and 1, a or 0, a xor 1, --a, ~~a)
+    raise_event out(-a, ~a, int(a == 0), int(a != 0 and 1 != 0), int(a != 0 or 0 != 0), int(a != 0 xor 1 != 0), --a, ~~a)

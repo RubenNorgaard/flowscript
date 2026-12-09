@@ -17,14 +17,14 @@ session header) let a viewer join a stream that is already running.
 Encodings: varint = LEB128 (7 bits a byte, low first); zigzag maps signed to unsigned
 (0, -1, 1, -2 ... -> 0, 1, 2, 3 ...).  In frames a value is encoded by the type the program
 declares for it: int zigzag varint, float 8 bytes (IEEE, little endian), time zigzag varint,
-str varint length + bytes.
+str varint length + bytes, bool one byte (0 or 1).
 """
 
 import struct
 import zlib
 
 from . import values as V
-from .values import INT, FLOAT, STR, TIME, NONE_TYPE, Str, Time
+from .values import INT, FLOAT, STR, TIME, BOOL, NONE_TYPE, Str, Time
 
 __all__ = ["image_hash", "Replay", "read_frames", "SNAPSHOT_MAGIC"]
 
@@ -103,6 +103,8 @@ class Reader:
 
 def enc_value(t, v):
     """A value of declared type t, without a type tag (frames)."""
+    if t == BOOL:
+        return b"\x01" if v else b"\x00"
     if t == INT:
         return varint(zigzag(V.wrap(int(v))))
     if t == FLOAT:
@@ -114,7 +116,9 @@ def enc_value(t, v):
 
 
 def dec_value(t, r):
-    """-> int, float, Time, or bytes for a str."""
+    """-> int, float, Time, bool, or bytes for a str."""
+    if t == BOOL:
+        return r.byte() != 0
     if t == INT:
         return V.wrap(r.svarint())
     if t == FLOAT:
@@ -158,7 +162,9 @@ def snapshot(vm):
     for g in vm.globals:
         t = V.type_of(g)
         out.append(t)
-        if t == INT:
+        if t == BOOL:
+            out.append(1 if g else 0)
+        elif t == INT:
             out += struct.pack("<i", g)
         elif t == FLOAT:
             out += struct.pack("<d", g)
@@ -200,7 +206,9 @@ def restore(vm, data):
         t = r.byte()
         if t != V.type_of(vm.prog.globals[i]):
             raise ValueError("global %d has another type in the snapshot" % i)
-        if t == INT:
+        if t == BOOL:
+            gl.append(r.byte() != 0)
+        elif t == INT:
             gl.append(r.unpack("i"))
         elif t == FLOAT:
             gl.append(r.unpack("d"))

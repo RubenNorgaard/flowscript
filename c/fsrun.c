@@ -350,6 +350,10 @@ static int unquote(const char *text, char *out, int size)
 static fs_value parse_value(int t, const char *text, char *buf, int size)
 {
     switch (t) {
+    case FS_BOOL:
+        if (strcmp(text, "true") && strcmp(text, "false"))
+            die("not a bool (true or false)", text);
+        return fs_bool(text[0] == 't');
     case FS_INT:
         return fs_int(parse_wrapped(text));
 #if FS_HAS_FLOAT

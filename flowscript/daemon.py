@@ -54,7 +54,7 @@ class FsdError(Exception):
 def fmt_value(v):
     """A Python value as fsd writes it (the canonical text of traces)."""
     if isinstance(v, bool):
-        v = int(v)
+        return "true" if v else "false"
     if isinstance(v, int):
         return str(v)
     if isinstance(v, float):
@@ -75,7 +75,9 @@ _TIME = re.compile(r"^-?\d{4,}-\d\d-\d\dT")
 
 
 def parse_value(text):
-    """A value fsd wrote: int, float, str (quoted) or time (ISO, as datetime)."""
+    """A value fsd wrote: int, float, bool, str (quoted) or time (ISO, as datetime)."""
+    if text in ("true", "false"):
+        return text == "true"
     if text.startswith('"'):
         return V.unquote(text).decode("utf-8", "replace")
     if _TIME.match(text):

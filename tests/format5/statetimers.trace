@@ -1,0 +1,6 @@
+state a
+call log(1) -> 0
+call log(1) -> 0
+state b
+state a
+call log(1) -> 0

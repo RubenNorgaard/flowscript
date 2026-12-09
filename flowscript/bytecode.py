@@ -6,10 +6,11 @@ See SPEC.md section 8 for the normative description.
 import struct
 from collections import namedtuple
 
-from .values import pack_value, unpack_value, TYPE_NAMES, NONE_TYPE, show, BUILTINS, type_of
+from .values import pack_value, unpack_value, TYPE_NAMES, NONE_TYPE, BOOL, show, BUILTINS, type_of
 
 MAGIC = b"FSB1"
-FORMAT_VERSION = 5
+FORMAT_VERSION = 6
+OLDEST_FORMAT = 5    # format 5 (before bool): comparisons and logic give int 0/1
 HEADER_SIZE = 40
 FLAG_DEBUG = 1
 # Features the program needs from the VM.  A C VM built without one (FS_NO_FLOAT,
@@ -32,6 +33,7 @@ PARAM_RANGE = 1      # params section flags: the parameter has a range
 OPCODES = {
     "NOP": (0x00, None), "PUSH": (0x01, "i32"), "PUSH8": (0x02, "i8"), "PUSHS": (0x03, "u16"),
     "POP": (0x04, None), "DUP": (0x05, None), "PUSHF": (0x06, "f64"), "PUSHT": (0x07, "i64"),
+    "PUSHB": (0x08, "u8"),
     "LOADG": (0x10, "u16"), "STOREG": (0x11, "u16"), "LOADL": (0x12, "u8"), "STOREL": (0x13, "u8"),
     "ADD": (0x20, None), "SUB": (0x21, None), "MUL": (0x22, None), "DIV": (0x23, None),
     "MOD": (0x24, None), "NEG": (0x25, None), "BAND": (0x26, None), "BOR": (0x27, None),
@@ -60,15 +62,21 @@ FAULTS = {
 
 
 def pack_types(types):
-    """Parameter types, 2 bits each (int 0, float 1, str 2, time 3), first parameter lowest."""
+    """Parameter types, 2 bits each (int 0, float 1, str 2, time 3), first parameter lowest;
+    a bool is 0 here and set in bool_mask()."""
     v = 0
     for i, t in enumerate(types):
-        v |= t << (2 * i)
+        v |= (0 if t == BOOL else t) << (2 * i)
     return v
 
 
-def unpack_types(v, n):
-    return tuple((v >> (2 * i)) & 3 for i in range(n))
+def bool_mask(types):
+    """Format 6: bit i set if parameter i is a bool."""
+    return sum(1 << i for i, t in enumerate(types) if t == BOOL)
+
+
+def unpack_types(v, n, mask=0):
+    return tuple(BOOL if mask >> i & 1 else (v >> (2 * i)) & 3 for i in range(n))
 
 
 class Param(namedtuple("Param", "name type default lo hi help")):
@@ -83,6 +91,7 @@ class Program:
     def __init__(self):
         self.name = None
         self.version = 0
+        self.format = FORMAT_VERSION   # the image format (5: loaded from an image without bool)
         self.strings = []      # list[str] (non-UTF-8 bytes kept with surrogateescape)
         self.globals = []      # initial values (int, float, values.Str, values.Time)
         self.externs = []      # (name, argc, param types, return type or NONE_TYPE)
@@ -210,8 +219,11 @@ class Program:
             return strings.index(s)
 
         name_idx = sidx(self.name)
-        ext = b"".join(struct.pack("<HBBI", sidx(n), a, r, pack_types(ts)) for n, a, ts, r in self.externs)
-        evs = b"".join(struct.pack("<HBBH", sidx(n), a, 0, pack_types(ts)) for n, a, ts in self.events)
+        v6 = self.format >= 6       # a format-5 program is written back as it was
+        ext = b"".join(struct.pack("<HBBI", sidx(n), a, r, pack_types(ts)) +
+                       (struct.pack("<I", bool_mask(ts)) if v6 else b"") for n, a, ts, r in self.externs)
+        evs = b"".join(struct.pack("<HBBH", sidx(n), a, bool_mask(ts) if v6 else 0, pack_types(ts))
+                       for n, a, ts in self.events)
         glb = b"".join(pack_value(v, lambda b: sidx(b.decode("utf-8", "surrogateescape"))) for v in self.globals)
         sts = b"".join(struct.pack("<H", sidx(n)) for n in self.states)
         tms = b"".join(struct.pack("<H", e) for e in self.timers)
@@ -235,7 +247,7 @@ class Program:
             b = s.encode("utf-8", "surrogateescape")
             strs += struct.pack("<H", len(b)) + b + b"\x00"
         header = MAGIC + struct.pack(
-            "<HHHHHHHHHHHHIHHHH", FORMAT_VERSION, (FLAG_DEBUG if debug else 0) | features(self), name_idx,
+            "<HHHHHHHHHHHHIHHHH", self.format, (FLAG_DEBUG if debug else 0) | features(self), name_idx,
             self.version & 0xFFFF, len(strings), len(self.globals), len(self.externs),
             len(self.events), len(self.states), len(self.timers), len(self.funcs),
             len(self.handlers), len(self.code), len(self.param_info), len(self.rules),
@@ -259,11 +271,12 @@ class Program:
         if data[:4] != MAGIC:
             raise ValueError("not a FlowScript bytecode file")
         (ver,) = struct.unpack_from("<H", data, 4)
-        if ver != FORMAT_VERSION:
+        if not OLDEST_FORMAT <= ver <= FORMAT_VERSION:
             raise ValueError("unsupported bytecode version %d" % ver)
         (flags, name_idx, pver, ns, ng, nx, ne, nst, nt, nf, nh,
          csize, npr, nru, chk, _res) = struct.unpack_from("<HHHHHHHHHHHIHHHH", data, 6)
         p = cls()
+        p.format = ver
         off = HEADER_SIZE
         for _ in range(ns):
             (ln,) = struct.unpack_from("<H", data, off)
@@ -291,11 +304,12 @@ class Program:
         p.check = None if chk == NONE16 else chk
         for _ in range(nx):
             n, a, r, ts = struct.unpack_from("<HBBI", data, off)
-            p.externs.append((p.strings[n], a, unpack_types(ts, a), r))
-            off += 8
+            mask = struct.unpack_from("<I", data, off + 8)[0] if ver >= 6 else 0
+            p.externs.append((p.strings[n], a, unpack_types(ts, a, mask), r))
+            off += 12 if ver >= 6 else 8
         for _ in range(ne):
-            n, a, _r, ts = struct.unpack_from("<HBBH", data, off)
-            p.events.append((p.strings[n], a, unpack_types(ts, a)))
+            n, a, mask, ts = struct.unpack_from("<HBBH", data, off)
+            p.events.append((p.strings[n], a, unpack_types(ts, a, mask if ver >= 6 else 0)))
             off += 6
         for _ in range(nst):
             p.states.append(p.strings[struct.unpack_from("<H", data, off)[0]])
@@ -390,6 +404,8 @@ def operand_comment(prog, name, val, local_names=None):
         if name == "PUSHT":
             from .values import Time
             return show(Time(val))
+        if name == "PUSHB":
+            return "true" if val else "false"
         if name == "BUILTIN":
             b = BUILTINS[val]
             return "%s(%s) -> %s" % (b[0], ", ".join(TYPE_NAMES[t] for t in b[1]), TYPE_NAMES[b[2]])

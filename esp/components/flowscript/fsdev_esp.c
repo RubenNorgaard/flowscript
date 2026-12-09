@@ -421,7 +421,7 @@ static void fs_task(void *arg)
                 if (m.level != last_level[m.pin]) {
                     last_level[m.pin] = m.level;
                     if (m.pin == CONFIG_FLOWSCRIPT_BUTTON_GPIO) {
-                        fs_value pressed = fs_int(m.level == 0);
+                        fs_value pressed = fs_bool(m.level == 0);
                         fsdev_post(&dev, "button", &pressed, 1);
                     } else {
                         fs_value v[2] = {fs_int(m.pin), fs_int(m.level)};

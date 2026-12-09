@@ -187,6 +187,25 @@ locals, timers); switch the sink back to a recording to debug.
 | C sink | `fs_set_record_sink` | `fs_set_observe_sink` |
 | Python | `Machine(record=...)`, `Replay` | `Machine(observe=...)`, `Monitor` |
 
+### Upgrading scripts to 0.10: bool
+
+0.10 adds the type `bool`. Comparisons and `and`/`or`/`xor`/`not` give one, and a
+condition must be one, so an int is no longer a truth value. `flowscript migrate FILE.fs
+[-w]` (or `flowscript.migrate(source)`) rewrites a script:
+
+* an int variable or function that only holds or returns truth values (`int busy = 0`,
+  `busy = x > 3`, `return a and b`) and is only used as one becomes a `bool`, and
+  `busy == 1` / `busy != 0` become `busy`, `busy == 0` becomes `not busy`;
+* any other int used as a condition is compared: `if count:` becomes `if count != 0:`;
+* a truth value used as a number is converted: `n = n + (a > b)` becomes
+  `n = n + int(a > b)`.
+
+What the host sees (extern and event signatures, parameters, function parameters) is left
+as it is; change those by hand when the host side changes too. Hosts can keep passing
+ints: where the program expects a bool, the VMs take an int (non-zero is true), and an int
+the program expects may be given as a bool. Bytecode is now format 6; 0.10 still loads
+and runs format-5 images unchanged, so deployed images keep working.
+
 ### Upgrading scripts from 0.1
 
 0.2 dropped `any_state`: only states handle events, `on boot` lives in the initial state,
@@ -355,12 +374,12 @@ flow tracker version 3          # name + version are stored in the bytecode
 
 extern gps_speed() -> int       # functions the host provides (bound by name at load)
 extern send_position(int reason, str note)   # no '-> type': returns nothing
-event ignition(int active)      # events the host raises (up to 8 typed args)
+event ignition(bool active)     # events the host raises (up to 8 typed args)
 timer report                    # VM-managed timer; also an event called "report"
 const LIMIT = 90                # compile-time constant (any type)
 param int max_reports = 100 in 1..1000   # a setting the host gives (read-only, typed, checked)
 require max_reports >= 10: "keep at least 10 reports"   # a rule the settings keep
-int reports = 0                 # global variables: int, float, str, time
+int reports = 0                 # global variables: int, float, bool, str, time
 time since = time(2026, 1, 1)
 
 func notify(int reason, int count) -> int, int:   # sub-process: sees params, consts, externs, not globals
@@ -391,7 +410,7 @@ state driving:                  # only states handle events: a state lists all i
       warning "speeding: {kmh} km/h, limit {LIMIT}"   # a log message: the host formats it
       reports, last_reason = notify(2, reports)   # several results, assigned in order
     elif kmh == 0 and now() - since > 10min:
-      raise_event ignition(0)   # queued for the script + host notified
+      raise_event ignition(false)   # queued for the script + host notified
     else:
       slow_reports = slow_reports + 1
       reports, last_reason = notify(1, reports)
@@ -404,8 +423,9 @@ Blocks are defined by indentation, as in Python: a header line ends with `:` and
 body is indented below it (the formatter uses 2 spaces; tabs are rejected). `pass`
 marks an empty block. One statement per line, so every line is one flowchart node.
 
-Four types — `int` (int32), `float` (double), `str`, `time` (UTC, ms) — checked at compile
-time, with int → float promotion and nothing else implicit; built-in conversions
+Five types — `int` (int32), `float` (double), `bool` (`true`/`false`), `str`, `time` (UTC,
+ms) — checked at compile time, with int → float promotion and nothing else implicit
+(conditions are bools: `if count != 0:`, and `int(b)` turns a bool into 1 or 0); built-in conversions
 (`int() float() str() time()`), string (`len substr find`), time (`now date year … weekday`)
 and math functions (`abs min max floor ceil round sqrt exp log pow`). Statements:
 Settings come in as parameters (`param`, with `require` rules; see above).
@@ -485,7 +505,7 @@ void logic_init(const uint8_t *image, size_t len) {
 }
 
 void on_ignition(int on) {                         /* firmware event -> script */
-    fs_value arg = fs_int(on);                      /* fs_float(), fs_time(), fs_cstr("text") */
+    fs_value arg = fs_bool(on);                     /* fs_int(), fs_float(), fs_time(), fs_cstr("text") */
     fs_post(&vm, fs_event_id(&vm, "ignition"), &arg, 1);
     fs_run(&vm, 100000);
 }

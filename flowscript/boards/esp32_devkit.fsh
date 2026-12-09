@@ -19,7 +19,7 @@ extern adc_mv(int channel) -> int
 extern deep_sleep(int ms)
 
 # The BOOT button was pressed (1) or released (0).
-event button(int pressed)
+event button(bool pressed)
 # An edge on a pin armed with gpio_watch.
 event gpio(int pin, int level)
 # The program resumed after deep_sleep (cause 1: its timer).

@@ -40,7 +40,7 @@ extern gpio_read(int pin) -> int           @read
 extern gpio_watch(int pin)                 @action   (then: event gpio(pin, level) on each edge)
 extern adc_mv(int channel) -> int          @read     (ADC1, calibrated where the chip allows)
 extern deep_sleep(int ms)                  @action   (once idle; resumes with wake(1))
-event button(int pressed)
+event button(bool pressed)
 event gpio(int pin, int level)
 event wake(int cause)
 ```

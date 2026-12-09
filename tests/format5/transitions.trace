@@ -1,0 +1,34 @@
+call log(1) -> 0
+state b
+call log(20) -> 0
+call log(21) -> 0
+call log(102) -> 0
+state a
+call log(10) -> 0
+call log(103) -> 0
+call log(3) -> 0
+call log(12) -> 0
+call log(101) -> 0
+call log(11) -> 0
+state b
+call log(20) -> 0
+call log(107) -> 0
+call log(7) -> 0
+call log(21) -> 0
+call log(102) -> 0
+call log(20) -> 0
+emit poke()
+call log(21) -> 0
+call log(102) -> 0
+state c
+call log(30) -> 0
+call log(31) -> 0
+call log(31) -> 0
+state a
+call log(10) -> 0
+call log(102) -> 0
+call log(11) -> 0
+state c
+call log(30) -> 0
+call log(31) -> 0
+global[0] = 3

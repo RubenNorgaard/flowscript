@@ -1,0 +1,5 @@
+call say("hello",1)
+call say("world",2)
+call say("hello",3)
+state main
+call say("again\n\t\"quoted\"",4)

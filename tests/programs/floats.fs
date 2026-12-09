@@ -44,8 +44,8 @@ state main:
     shows(str(100000000000000.0))
     shows(str(0.0001))
     shows(str(0.00001))
-    showi(1.5 < 2)
-    showi(1.0 == 1)
+    showi(int(1.5 < 2))
+    showi(int(1.0 == 1))
 
   on calc(a, b):
     total = total + a / b

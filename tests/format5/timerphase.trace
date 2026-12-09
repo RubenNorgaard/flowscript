@@ -1,0 +1,20 @@
+state b
+call log("enter b",0)
+call log("b beat",1)
+state a
+call log("a beat",2)
+state b
+call log("enter b",2)
+call log("b beat",3)
+call log("b beat",4)
+call log("b beat",5)
+call log("watchdog",5)
+state c
+call log("enter c",5)
+call log("c beat",6)
+state b
+call log("enter b",6)
+call log("b beat",7)
+state a
+call log("a beat",8)
+global[0] = 8

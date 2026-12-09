@@ -193,11 +193,14 @@ extern "C" {
 #define FS_CSTR  4              /* host -> VM only: a NUL-terminated C string to copy
                                    (extern results, fs_post arguments); see fs_cstr() */
 #define FS_NONE_TYPE 4          /* fs_extern_ret(): the extern returns nothing */
+#define FS_BOOL  5              /* true/false in as.i (1/0); image format 6.  A host may give an
+                                   FS_INT where a bool is expected (non-zero: true) and an
+                                   FS_BOOL where an int is (1/0) */
 
 typedef struct {
-    uint8_t type;               /* FS_INT, FS_FLOAT, FS_STR, FS_TIME (FS_CSTR from the host) */
+    uint8_t type;               /* FS_INT, FS_FLOAT, FS_STR, FS_TIME, FS_BOOL (FS_CSTR from the host) */
     union {
-        int32_t i;              /* FS_INT                                         */
+        int32_t i;              /* FS_INT; FS_BOOL: 0 or 1                        */
 #if FS_HAS_FLOAT
         double f;               /* FS_FLOAT                                       */
 #endif
@@ -212,6 +215,7 @@ typedef struct {
 } fs_value;
 
 static inline fs_value fs_int(int32_t i) { fs_value v; memset(&v, 0, sizeof(v)); v.type = FS_INT; v.as.i = i; return v; }
+static inline fs_value fs_bool(int b) { fs_value v; memset(&v, 0, sizeof(v)); v.type = FS_BOOL; v.as.i = b != 0; return v; }
 #if FS_HAS_FLOAT
 static inline fs_value fs_float(double f) { fs_value v; v.type = FS_FLOAT; v.as.f = f; return v; }
 #endif
@@ -321,7 +325,7 @@ struct fs_vm {
     const uint8_t *globals_init;
     const uint8_t *params_tab;  /* 24 bytes each */
     const uint8_t *rules_tab;   /* 2 bytes each  */
-    const uint8_t *externs_tab; /* 8 bytes each */
+    const uint8_t *externs_tab; /* 8 bytes each (format 6: 12, with the bool mask) */
     const uint8_t *events_tab;  /* 6 bytes each */
     const uint8_t *states_tab;  /* 2 bytes each */
     const uint8_t *timers_tab;  /* 2 bytes each */
@@ -337,6 +341,8 @@ struct fs_vm {
     uint16_t prog_name;         /* string index or FS_NONE16 */
     uint16_t prog_version;
     uint8_t  loaded;
+    uint8_t  bools;             /* image format 6: comparisons and logic give FS_BOOL (5: int 0/1) */
+    uint8_t  ext_stride;        /* bytes per externs_tab entry: 8, or 12 in format 6 */
 
     /* --- host bindings --- */
     fs_extern_fn bound[FS_MAX_EXTERNS];

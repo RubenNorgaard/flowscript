@@ -1,0 +1,19 @@
+timer every beat 1000
+state idle
+timer start once 500
+timer every local 200
+call log(1) -> 0
+call log(3) -> 0
+call log(2) -> 0
+fire once ignored
+call log(1) -> 0
+state busy
+timer start once 100
+timer stop beat
+timer stop local
+fire local ignored
+call log(4) -> 0
+state idle
+timer start once 500
+timer every local 200
+fire beat ignored

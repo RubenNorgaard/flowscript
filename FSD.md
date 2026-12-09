@@ -26,7 +26,8 @@ pushed to an adapter, against 10 s for the same work in Python `Machine`s).
   machines, forward it, e.g. `ssh -L /tmp/fsd.sock:/run/fsd/fsd.sock host`.
 * UTF-8 lines ending in `\n`, at most 16 MiB. Words are split on whitespace; a word starting
   with `"` runs to its closing quote. Values are written by type, as in scenarios and
-  traces: `12`, `2.5`, `"a b\n"`, and times as `2026-12-09T12:00:00.000Z` or ms since 1970.
+  traces: `12`, `2.5`, `true`, `"a b\n"`, and times as `2026-12-09T12:00:00.000Z` or ms since
+  1970. An adapter may give `1`/`0` for a bool and `true`/`false` for an int (as the C API).
 * **Requests** are answered in order: zero or more data lines starting `= `, then
   `ok [WORDS]` or `err CODE MESSAGE`.
 * **Pushed lines** start with `> RUNNER ` and may come before a reply. They are actions,

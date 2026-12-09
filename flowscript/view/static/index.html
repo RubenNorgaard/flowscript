@@ -121,13 +121,14 @@ function fmtT(t, frame) {
 }
 
 function num(text, type) {
+  if (type === "bool") return text === "true" ? 1 : text === "false" ? 0 : null;
   if (type !== "int" && type !== "float") return null;
   const v = parseFloat(text);
   return isFinite(v) ? v : null;
 }
 
 function spark(i, type) {
-  if (type !== "int" && type !== "float" || points.length < 2) return "";
+  if (type !== "int" && type !== "float" && type !== "bool" || points.length < 2) return "";
   const n = points.length, step = Math.max(1, Math.floor(n / 240));
   const xs = [], ys = [];
   for (let j = 0; j < n; j += step) { const v = num(points[j][3][i], type); if (v != null) { xs.push(j); ys.push(v); } }

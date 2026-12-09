@@ -153,9 +153,10 @@ def main(argv=None):
     p.add_argument("--no-browser", action="store_true")
     p.add_argument("--no-echo", action="store_true",
                    help="don't copy the input to stdout (default: copy it when stdout is redirected)")
-    p = sub.add_parser("migrate")
+    p = sub.add_parser("migrate", help="rewrite an older script for this version (0.1 any_state; "
+                       "0.10 bool: truth ints become bools, int conditions are compared)")
     p.add_argument("file")
-    p.add_argument("-w", "--write", action="store_true")
+    p.add_argument("-w", "--write", action="store_true", help="rewrite FILE in place (default: print it)")
     p = sub.add_parser("profile")
     p.add_argument("file")
     p.add_argument("recording")

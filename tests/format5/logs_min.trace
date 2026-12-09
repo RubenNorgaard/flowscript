@@ -1,0 +1,8 @@
+state idle
+log info "idle got 2, count 2"
+log info "idle got 4, count 6"
+log warning "count 6 is over 5: busy now"
+state busy
+log debug "entered busy"
+log error "busy: dropped 1"
+global[0] = 6

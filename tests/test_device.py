@@ -19,7 +19,7 @@ param int period = 500 in 50..5000
 extern led(int r, int g, int b)
 extern gpio_watch(int pin)
 extern deep_sleep(int ms)
-event button(int pressed)
+event button(bool pressed)
 event gpio(int pin, int level)
 event wake(int cause)
 timer t
@@ -123,7 +123,9 @@ class Sim(unittest.TestCase):
         # an image damaged on the way
         img = flowscript.compile(BLINK).to_bytes()
         self.dev.request("deploy-begin %d" % len(img))
-        self.dev.request("deploy-data 0 %s" % (img[:10] + bytes([img[10] ^ 1]) + img[11:]).hex())
+        bad_img = img[:10] + bytes([img[10] ^ 1]) + img[11:]
+        for off in range(0, len(bad_img), 512):
+            self.dev.request("deploy-data %d %s" % (off, bad_img[off:off + 512].hex()))
         with self.assertRaises(DeviceError) as cm:
             self.dev.request("deploy-end %08x" % __import__("zlib").crc32(img))
         self.assertIn(cm.exception.code, ("hash", "image"))

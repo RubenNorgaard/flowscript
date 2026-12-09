@@ -1,0 +1,61 @@
+state one
+call show(1,2,3) -> 0
+call show(1,0,0) -> 0
+call show(0,0,0) -> 0
+call show(1,2,3) -> 0
+call show(10,0,-1) -> 0
+state two
+call show(3,2,1) -> 0
+call show(20,10,99) -> 0
+state one
+call show(0,0,-1) -> 0
+emit item(0)
+emit item(1)
+emit item(2)
+call show(3,0,0) -> 0
+emit item(0)
+emit item(1)
+emit item(2)
+emit item(3)
+emit item(4)
+emit item(5)
+emit item(6)
+emit item(7)
+emit item(8)
+emit item(9)
+emit item(10)
+emit item(11)
+emit item(12)
+emit item(13)
+emit item(14)
+emit item(15)
+call show(16,3,0) -> 0
+emit item(0)
+emit item(1)
+emit item(2)
+emit item(3)
+emit item(4)
+emit item(5)
+emit item(6)
+emit item(7)
+emit item(8)
+emit item(9)
+emit item(10)
+emit item(11)
+emit item(12)
+emit item(13)
+emit item(14)
+emit item(15)
+emit item(16)
+fault 7 at 39
+emit item(17)
+fault 7 at 39
+emit item(18)
+fault 7 at 39
+emit item(19)
+fault 7 at 39
+call show(20,19,0) -> 0
+global[0] = 35
+state two
+call show(-3,-2,-1) -> 0
+global[0] = 35

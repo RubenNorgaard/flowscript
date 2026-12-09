@@ -59,7 +59,7 @@ class Errors(unittest.TestCase):
         self.bad("event e\nstate main:\n  on boot:\n    emit e\n", "use 'raise_event e'")
 
     def test_any_indent_width(self):
-        _ast, prog, _ = compile_source("int x\nstate main:\n  on boot:\n      if x:\n          x = 1\n      else:\n          x = 2\n")
+        _ast, prog, _ = compile_source("bool x\nint y\nstate main:\n  on boot:\n      if x:\n          y = 1\n      else:\n          y = 2\n")
         self.assertTrue(prog.code)
 
     def test_error_line(self):
@@ -73,7 +73,7 @@ class Errors(unittest.TestCase):
         self.bad("initial state a:\n  pass\nstate b:\n  on boot:\n    pass\n",
                  "'on boot' goes in the initial state ('a')")
         self.bad("state a:\n  int n\n  on boot:\n    n = 1\n", "'on boot' runs before 'a' is entered")
-        self.bad("state main:\n  x = 1\n", "only variables (int/float/str/time) and 'on' handlers")
+        self.bad("state main:\n  x = 1\n", "only variables (int/float/bool/str/time) and 'on' handlers")
         self.bad("state any_state:\n  pass\n", "keyword")
         # 'on boot' in the initial state, also when it is not the first one
         _ast, prog, _ = compile_source("state a:\n  pass\ninitial state b:\n  on boot:\n    pass\n")
@@ -152,7 +152,7 @@ class Errors(unittest.TestCase):
         self.assertTrue(prog.code)
 
     def test_magic_number_warning(self):
-        src = ("const LIMIT = 4\nint x\nfunc f(int n) -> int:\n  return n > 7\n"
+        src = ("const LIMIT = 4\nint x\nfunc f(int n) -> bool:\n  return n > 7\n"
                "state main:\n  on boot:\n    if x == 0 or x != -1 or x < 1 or x > LIMIT or x >= LIMIT / 2:\n"
                "      pass\n    while -300 < x:\n      x = x - 1\n")
         _ast, _prog, dbg = compile_source(src)
@@ -183,13 +183,13 @@ state main:
             calls.append(args[0])
             return args[0]
         vm, _ = run("""
-extern f(int x) -> int
+extern f(int x) -> bool
 int r
 state main:
   on boot:
-    r = f(0) and f(1)
-    r = r + (f(2) or f(3)) * 10
-    r = r + (f(0) xor f(4)) * 100
+    r = int(f(0) and f(1))
+    r = r + int(f(2) or f(3)) * 10
+    r = r + int(f(0) xor f(4)) * 100
 """, externs={"f": f})
         self.assertEqual(calls, [0, 2, 0, 4])
         self.assertEqual(g(vm, "r"), 110)
@@ -361,8 +361,14 @@ class Types(unittest.TestCase):
         self.bad(self.boot("int x = 1.5"), "'x' is int: got float, expected int")
         self.bad(self.boot('float f = "a"'), "got str, expected float")
         self.bad(self.boot("int x = 1 + \"a\""), "cannot use '+' on int and str")
-        self.bad(self.boot("if 1.5:\n  pass"), "a condition must be an int")
-        self.bad(self.boot('if "a" and 1:\n  pass'), "'and' needs conditions (int), not str")
+        self.bad(self.boot("if 1.5:\n  pass"), "a condition must be a bool (true or false), not float")
+        self.bad(self.boot("if 1:\n  pass"), "a condition must be a bool (true or false), not int: compare it")
+        self.bad(self.boot('if "a" and true:\n  pass'), "'and' needs conditions (bool), not str")
+        self.bad(self.boot("int x = 1 + (2 > 1)"), "cannot use '+' on int and bool: a bool is true or false")
+        self.bad(self.boot("bool b = 1"), "'b' is bool: got int, expected bool: compare it")
+        self.bad(self.boot("bool b = not 1"), "'not' needs a condition (bool), not int")
+        self.bad(self.boot("bool b = bool(1)"), "there is no bool(): compare instead")
+        self.bad(self.boot("bool b = true < false"), "cannot use '<' on bool and bool")
         self.bad(self.boot("time t = now() + 1.5"), "cannot use '+' on time and float")
         self.bad(self.boot("int x = ~1.5"), "'~' needs an int operand")
         self.bad(self.boot("int x = len(5)"), "no len() takes (int)")

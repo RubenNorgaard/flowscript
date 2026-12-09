@@ -34,8 +34,9 @@ _BITS = {"BAND": "&", "BOR": "|", "BXOR": "^"}
 _BINOPS = set(_ARITH) | set(_CMP) | set(_BITS) | {"DIV", "MOD", "SHL", "SHR"}
 _BUILTINS = {0, 24, 26, 27, 28, 29}     # float(int), abs(int), min/max (int, float)
 
-# What is known about a value while compiling: int, float, a comparison (an int 0/1
-# kept as a Python condition), other (str, time: not operated on here), or None.
+# What is known about a value while compiling: int, float, a comparison (kept as a Python
+# condition: a bool in format 6, an int 0/1 in format 5), other (str, time: not operated on
+# here), or None.
 I, F, C, O = "i", "f", "c", "o"
 
 
@@ -108,17 +109,34 @@ class _Gen:
         self.sym.append((expr, typ))
         self.maxrel = max(self.maxrel, len(self.sym) - self.below)
 
-    @staticmethod
-    def val(e):
-        """The FlowScript value of an entry (a comparison becomes 0/1)."""
+    def val(self, e):
+        """The FlowScript value of an entry (a comparison becomes a bool; format 5: 0/1)."""
         expr, typ = e
-        return "(1 if %s else 0)" % expr if typ == C else expr
+        if typ != C:
+            return expr
+        return "(%s)" % expr if self.vm.bools else "(1 if %s else 0)" % expr
 
     @staticmethod
     def cond(e):
         """An int entry as a Python condition (true when non-zero)."""
         expr, typ = e
         return expr if typ == C else "%s != 0" % expr
+
+    def truth(self, state, i, e):
+        """A JZ/JNZ/NOT/BOOL operand (a bool, or an int: non-zero) as a Python condition."""
+        expr, typ = e
+        if typ == C:
+            return expr
+        if typ == I:
+            return "%s != 0" % expr
+        if typ is not None:
+            raise _Stop()
+        self.bail(state, i, "%s.__class__ is not bool and type(%s) is not int" % (expr, expr))
+        return expr
+
+    def ints(self):
+        """Entry types that are FlowScript ints (format 5: comparisons are ints too)."""
+        return (I,) if self.vm.bools else (I, C)
 
     def wrapped(self, t, expr):
         """t = intops.wrap(expr)"""
@@ -152,7 +170,7 @@ class _Gen:
 
     def need(self, state, i, e, typ):
         """Make sure entry e has type typ (int or float); returns it known as such."""
-        if e[1] == typ or (typ == I and e[1] == C):
+        if e[1] == typ or (typ == I and e[1] == C and not self.vm.bools):
             return e
         if e[1] is not None:
             raise _Stop()       # known to be another type: the interpreter faults or handles it
@@ -175,6 +193,8 @@ class _Gen:
             pass
         elif name in ("PUSH", "PUSH8"):
             self.push(repr(arg), I)
+        elif name == "PUSHB":
+            self.push("True" if arg else "False", C)
         elif name == "PUSHF":
             literal = math.isfinite(arg) and float(repr(arg)) == arg
             self.push(repr(arg) if literal else self.const(arg), F)
@@ -223,8 +243,8 @@ class _Gen:
         elif name in ("NOT", "BOOL"):
             if self.peek(1)[0] in (F, O):
                 raise _Stop()
-            c = self.cond(self.need(state, i, self.pop(), I))
-            self.push(("not (%s)" % c) if name == "NOT" else c, C)
+            c = self.truth(state, i, self.pop())
+            self.push(("not (%s)" % c) if name == "NOT" else "bool(%s)" % c, C)
         elif name in ("NEG", "BNOT"):
             self.unary(state, i, name)
         elif name in _BINOPS:
@@ -244,7 +264,7 @@ class _Gen:
         elif name in ("JZ", "JNZ"):
             if self.peek(1)[0] in (F, O):
                 raise _Stop()
-            c = self.cond(self.need(state, i, self.pop(), I))
+            c = self.truth(state, i, self.pop())
             self.emit(("if not (%s):" if name == "JZ" else "if %s:") % c)
             self.ind += 1
             self.leave(arg, i + 1, pc)
@@ -288,7 +308,7 @@ class _Gen:
 
     def unary(self, state, i, name):
         (ta,) = self.peek(1)
-        if ta == O or (ta == F and name == "BNOT"):
+        if ta == O or (ta == F and name == "BNOT") or (ta == C and self.vm.bools):
             raise _Stop()
         e = self.pop()
         t = self.temp()
@@ -313,7 +333,9 @@ class _Gen:
 
     def binop(self, state, i, name):
         ta, tb = self.peek(2)
-        ints = (I, C)
+        ints = self.ints()
+        if C in (ta, tb) and self.vm.bools:
+            raise _Stop()                 # bools: == and != by the interpreter, the rest fault
         int_only = name in _BITS or name in ("MOD", "SHL", "SHR")
         if O in (ta, tb) or (ta in ints and tb == F) or (ta == F and tb in ints) \
                 or (int_only and F in (ta, tb)):
@@ -395,7 +417,8 @@ class _Gen:
             raise _Stop()
         argc = 2 if idx >= 26 else 1
         want = F if idx in (28, 29) else I
-        if any(t not in (None, want) and not (want == I and t == C) for t in self.peek(argc)):
+        if any(t not in (None, want) and not (want == I and t == C and not self.vm.bools)
+               for t in self.peek(argc)):
             raise _Stop()
         args = [self.pop() for _ in range(argc)][::-1]
         args = [self.val(self.need(state, i, e, want)) for e in args]

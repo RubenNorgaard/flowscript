@@ -1,0 +1,24 @@
+state main
+call fired(1,1) -> 0
+call fired(1,2) -> 0
+call fired(2,1) -> 0
+call fired(2,2) -> 0
+call fired(2,3) -> 0
+call fired(2,4) -> 0
+call fired(2,5) -> 0
+call fired(2,6) -> 0
+call fired(3,1) -> 0
+call fired(3,2) -> 0
+call fired(3,3) -> 0
+call fired(4,0) -> 0
+call fired(4,0) -> 0
+call fired(4,0) -> 0
+call fired(2,7) -> 0
+call fired(2,8) -> 0
+call fired(4,0) -> 0
+global[0] = 2
+global[1] = 8
+global[2] = 3
+global[0] = 2
+global[1] = 8
+global[2] = 3

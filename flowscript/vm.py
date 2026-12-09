@@ -8,7 +8,7 @@ import struct
 from .bytecode import Program, BY_CODE, OPERAND_SIZE, EV_BOOT, EV_ENTER, EV_EXIT, EV_PARAMS, FAULTS
 from .intops import wrap, DivZero
 from . import values as V
-from .values import INT, FLOAT, STR, TIME, NONE_TYPE, Str, Time
+from .values import INT, FLOAT, STR, TIME, BOOL, NONE_TYPE, Str, Time
 from .blocks import compile_block
 
 STACK_SIZE = 64
@@ -96,6 +96,8 @@ class VM:
             self._image = image
         self.prog = prog
         self.code = prog.code
+        # format 6: comparisons and logic give bools; format 5: int 0/1
+        self.bools = getattr(prog, "format", 6) >= 6
         self._decoded = {}         # pc -> (opcode, name, operand, next pc)
         self._strs = {}            # string index -> its Str (PUSHS)
         self._blocks = {}          # pc -> times reached (int), its block (fn, length) or None
@@ -273,6 +275,10 @@ class VM:
             raise V.ValueFault(V.TYPE_MISMATCH)
         if t == FLOAT and vt == INT:
             return float(v)
+        if t == BOOL and vt == INT:           # a host may give an int for a bool (non-zero: true)
+            return v != 0
+        if t == INT and vt == BOOL:           # ... and a bool for an int
+            return int(v)
         if vt != t:
             raise V.ValueFault(V.TYPE_MISMATCH)
         if vt == INT:
@@ -704,6 +710,8 @@ class VM:
 
         if name in ("PUSH", "PUSH8"):
             push(arg)
+        elif name == "PUSHB":
+            push(arg != 0)
         elif name == "PUSHF":
             push(arg)
         elif name == "PUSHT":
@@ -758,6 +766,8 @@ class VM:
                 raise Fault(f.code)
             if isinstance(r, bytes):
                 r = self.alloc_or_fault(r)      # the operands are still on the stack (roots)
+            elif r.__class__ is bool and not self.bools:
+                r = int(r)
             del self.stack[-2:]
             push(r)
         elif name == "NEG":
@@ -772,16 +782,16 @@ class VM:
         elif name == "BNOT":
             push(wrap(~self.pop_int()))
         elif name == "NOT":
-            push(0 if self.pop_int() else 1)
+            push(self.truth(not self.pop_truth()))
         elif name == "BOOL":
-            push(1 if self.pop_int() else 0)
+            push(self.truth(self.pop_truth()))
         elif name == "JMP":
             self.pc = arg
         elif name == "JZ":
-            if self.pop_int() == 0:
+            if not self.pop_truth():
                 self.pc = arg
         elif name == "JNZ":
-            if self.pop_int() != 0:
+            if self.pop_truth():
                 self.pc = arg
         elif name == "CALL":
             if arg >= len(self.prog.funcs):
@@ -935,6 +945,17 @@ class VM:
             raise Fault(10)
         return v
 
+    def pop_truth(self):
+        """A condition: a bool, or an int (non-zero: true)."""
+        v = self.pop()
+        if v.__class__ is not bool and V.type_of(v) != INT:
+            raise Fault(10)
+        return bool(v)
+
+    def truth(self, b):
+        """The result of a comparison or logic operator: a bool (format 5: int 0/1)."""
+        return b if self.bools else int(b)
+
     def _now(self):
         ms = V.wrap64(self.clock(self)) if self.clock else 0
         if self.rec:
@@ -1033,12 +1054,13 @@ def _op_pop(vm, arg):
     return RUNNING
 
 
-def _pop_int(vm):
+def _pop_truth(vm):
     st = vm.stack
     if not st:
         raise Fault(2)
     v = st.pop()
-    if type(v) is not int and V.type_of(v) != INT:
+    c = v.__class__
+    if c is not bool and c is not int and V.type_of(v) != INT:
         raise Fault(10)
     return v
 
@@ -1049,23 +1071,27 @@ def _op_jmp(vm, arg):
 
 
 def _op_jz(vm, arg):
-    if _pop_int(vm) == 0:
+    if not _pop_truth(vm):
         vm.pc = arg
     return RUNNING
 
 
 def _op_jnz(vm, arg):
-    if _pop_int(vm) != 0:
+    if _pop_truth(vm):
         vm.pc = arg
     return RUNNING
 
 
 def _op_not(vm, arg):
-    return _push(vm, 0 if _pop_int(vm) else 1)
+    return _push(vm, vm.truth(not _pop_truth(vm)))
 
 
 def _op_bool(vm, arg):
-    return _push(vm, 1 if _pop_int(vm) else 0)
+    return _push(vm, vm.truth(bool(_pop_truth(vm))))
+
+
+def _op_pushb(vm, arg):
+    return _push(vm, arg != 0)
 
 
 _FLOAT_FAST = {
@@ -1073,13 +1099,20 @@ _FLOAT_FAST = {
     "==": lambda a, b: int(a == b), "!=": lambda a, b: int(a != b), "<": lambda a, b: int(a < b),
     "<=": lambda a, b: int(a <= b), ">": lambda a, b: int(a > b), ">=": lambda a, b: int(a >= b),
 }
+_CMP_FAST = {                      # format 6: comparisons give bools
+    "==": lambda a, b: a == b, "!=": lambda a, b: a != b, "<": lambda a, b: a < b,
+    "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b,
+}
 
 
 def _binop(name):
     """ints, and + - * and comparisons on two floats, here; everything else as before."""
     op = BINOPS[name]
-    ifn = _IBIN[op]
-    ffn = _FLOAT_FAST.get(op)
+    ifn5 = _IBIN[op]
+    ffn5 = _FLOAT_FAST.get(op)
+    ifn6 = ffn6 = _CMP_FAST.get(op)
+    if ifn6 is None:
+        ifn6, ffn6 = ifn5, ffn5
 
     def run(vm, arg):
         st = vm.stack
@@ -1088,11 +1121,11 @@ def _binop(name):
             ta, tb = type(a), type(b)
             if ta is int and tb is int:
                 try:
-                    r = ifn(a, b)
+                    r = (ifn6 if vm.bools else ifn5)(a, b)
                 except DivZero:
                     raise Fault(3)
-            elif ta is float and tb is float and ffn is not None:
-                r = ffn(a, b)
+            elif ta is float and tb is float and ffn5 is not None:
+                r = (ffn6 if vm.bools else ffn5)(a, b)
             else:
                 return vm._execute_op(name, arg, vm.pc)
             del st[-2:]
@@ -1101,7 +1134,7 @@ def _binop(name):
     return run
 
 
-_PYTYPE = {INT: int, FLOAT: float, STR: Str, TIME: Time}
+_PYTYPE = {INT: int, FLOAT: float, STR: Str, TIME: Time, BOOL: bool}
 
 
 def _types_ok(args, ptypes):
@@ -1248,7 +1281,7 @@ _FAST = {_OPC["PUSH"][0]: _op_push, _OPC["PUSH8"][0]: _op_push, _OPC["PUSHF"][0]
          _OPC["LOADG"][0]: _op_loadg, _OPC["STOREG"][0]: _op_storeg,
          _OPC["LOADL"][0]: _op_loadl, _OPC["STOREL"][0]: _op_storel, _OPC["POP"][0]: _op_pop,
          _OPC["JMP"][0]: _op_jmp, _OPC["JZ"][0]: _op_jz, _OPC["JNZ"][0]: _op_jnz,
-         _OPC["NOT"][0]: _op_not, _OPC["BOOL"][0]: _op_bool,
+         _OPC["NOT"][0]: _op_not, _OPC["BOOL"][0]: _op_bool, _OPC["PUSHB"][0]: _op_pushb,
          _OPC["XCALL"][0]: _op_xcall, _OPC["BUILTIN"][0]: _op_builtin, _OPC["PUSHS"][0]: _op_pushs,
          _OPC["NEG"][0]: _op_neg, _OPC["CALL"][0]: _op_call, _OPC["RET"][0]: _op_ret,
          _OPC["RET0"][0]: _op_ret0}

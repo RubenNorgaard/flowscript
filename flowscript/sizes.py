@@ -86,7 +86,7 @@ def vm_code_bytes(cfg, record=True):
 
 # net stack effect of instructions that just fall through (CALL/XCALL/EMIT/RET handled apart)
 _EFFECT = {
-    "NOP": 0, "PUSH": 1, "PUSH8": 1, "PUSHS": 1, "PUSHF": 1, "PUSHT": 1, "POP": -1, "DUP": 1,
+    "NOP": 0, "PUSH": 1, "PUSH8": 1, "PUSHS": 1, "PUSHF": 1, "PUSHT": 1, "PUSHB": 1, "POP": -1, "DUP": 1,
     "LOADG": 1, "STOREG": -1, "LOADL": 1, "STOREL": -1,
     "NEG": 0, "BNOT": 0, "NOT": 0, "BOOL": 0, "TSTART": -1, "TEVERY": -1, "TSTOP": 0,
     "JMP": 0, "JZ": -1, "JNZ": -1,
@@ -333,7 +333,9 @@ def size_report(prog, debug=False, image=None):
                          "%d x 24 (name, help, flags, range)" % len(prog.param_info)))
     if prog.rules:
         sections.append(("rules", 2 * len(prog.rules), "%d x 2 (message)" % len(prog.rules)))
-    sections.append(("externs", 8 * len(prog.externs), "%d x 8 (name, argc, return and parameter types)" % len(prog.externs)))
+    xs = 12 if getattr(prog, "format", 6) >= 6 else 8
+    sections.append(("externs", xs * len(prog.externs), "%d x %d (name, argc, return and parameter types)"
+                     % (len(prog.externs), xs)))
     sections.append(("events", 6 * len(prog.events),
                      "%d x 6 (incl. built-in boot/enter/exit/params)" % len(prog.events)))
     sections.append(("states", 2 * len(prog.states), "%d x 2" % len(prog.states)))

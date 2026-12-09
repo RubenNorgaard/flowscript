@@ -1,0 +1,20 @@
+state main
+call log("n=3",7.5)
+call log("",0.0)
+call log("acc",1.5)
+call log("total",10.5)
+call log("negative",0.0)
+call log("",0.0)
+call log("acc",0.0)
+call log("total",0.0)
+call log("n=200",500.0)
+call log("big",100.0)
+call log("acc",9950.0)
+call log("total",700.0)
+call log("n=0",0.0)
+call log("",0.0)
+call log("acc",0.0)
+call log("total",0.0)
+global[0] = 0.0
+global[1] = 0
+global[2] = ""

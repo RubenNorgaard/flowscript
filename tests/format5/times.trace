@@ -1,0 +1,44 @@
+call show(1970-01-01T00:00:00.000Z)
+call show(2026-01-01T00:00:01.500Z)
+call show(2000-02-29T12:30:15.000Z)
+call show(1970-01-01T00:00:00.000Z)
+call show(2000-02-29T00:00:00.000Z)
+call info(45015000,1)
+call text("2025-12-31T23:59:59.999Z")
+call info(2147483647,3)
+call info(-2147483648,0)
+state main
+call show(2026-11-01T12:34:56.789Z)
+call parts(2026,11,1,12,34,56)
+call info(789,6)
+call info(2147483647,841709081)
+call show(2026-11-01T08:00:00.000Z)
+call show(1970-01-01T00:00:00.000Z)
+call parts(1970,1,1,0,0,0)
+call info(0,3)
+call info(-2147483648,-1793536496)
+call show(2026-11-01T08:00:01.500Z)
+call show(1969-12-31T23:59:59.999Z)
+call parts(1969,12,31,23,59,59)
+call info(999,2)
+call info(-1,0)
+call show(2026-11-01T08:00:01.500Z)
+call show(2026-11-01T11:30:05.500Z)
+call parts(2026,11,1,11,30,5)
+call info(500,6)
+call info(2147483647,1793532605)
+call show(2026-11-01T08:00:01.500Z)
+call show(2026-11-01T00:00:00.000Z)
+call show(2026-11-01T12:00:00.000Z)
+call show(2026-11-01T10:00:05.500Z)
+fault 13 at 178
+fault 13 at 178
+fault 13 at 178
+call show(2024-02-29T00:00:00.000Z)
+fault 13 at 191
+fault 13 at 191
+call show(9999-12-31T23:59:59.999Z)
+call parts(9999,12,31,23,59,59)
+call info(999,4)
+fault 13 at 158
+global[0] = 2026-11-01T11:30:05.500Z

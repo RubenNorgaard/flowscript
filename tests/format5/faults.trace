@@ -1,0 +1,23 @@
+state main
+fault 6 at 5
+call ping(100) -> 0
+call ping(14) -> 0
+fault 6 at 22
+call ping(13) -> 0
+fault 4 at 229
+call ping(1999) -> 0
+call ping(1110) -> 0
+fault 1 at 460
+call ping(1999) -> 0
+call ping(7) -> 0
+call ping(7) -> 0
+call ping(7) -> 0
+call ping(7) -> 0
+call ping(7) -> 0
+call ping(7) -> 0
+call ping(7) -> 0
+call ping(1999) -> 0
+fault 1 at 789
+call ping(5) -> 0
+global[0] = 5
+global[1] = 1

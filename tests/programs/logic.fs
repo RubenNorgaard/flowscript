@@ -12,25 +12,25 @@ int hits = 0
 
 state main:
   on test:
-    if a() and b():
+    if a() != 0 and b() != 0:
       mark(1)
-    if a() or b():
+    if a() != 0 or b() != 0:
       mark(2)
-    if not a() and not b() or c():
+    if a() == 0 and b() == 0 or c() != 0:
       mark(3)
-    if a() xor b():
+    if a() != 0 xor b() != 0:
       mark(4)
-    if not (a() xor c()):
+    if not (a() != 0 xor c() != 0):
       mark(5)
-    int v = a() and b() or c()
+    int v = int(a() != 0 and b() != 0 or c() != 0)
     mark(v)
-    v = (a() or b()) and c()
+    v = int((a() != 0 or b() != 0) and c() != 0)
     mark(v)
-    v = a() xor b() xor c()
+    v = int(a() != 0 xor b() != 0 xor c() != 0)
     mark(v)
-    v = not a()
+    v = int(a() == 0)
     mark(v)
-    while a() and hits < 3:
+    while a() != 0 and hits < 3:
       hits = hits + 1
     mark(hits)
     if a() > 1 and b() <= 5 or c() == -1:

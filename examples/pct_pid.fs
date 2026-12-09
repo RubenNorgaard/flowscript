@@ -39,7 +39,7 @@ func clamp(float x, float lo, float hi) -> float:
 
 # One tick of quoting at aggression a: inventory skew with a steered spread floor,
 # size and position cap.
-func quote(float a, int reduce_only):
+func quote(float a, bool reduce_only):
   float lo = param("min_half_spread_bps")
   float hi = param("max_half_spread_bps")
   float floor_bps = hi + (lo - hi) * a
@@ -58,11 +58,11 @@ func quote(float a, int reduce_only):
   diag("spread_floor_bps", floor_bps)
   diag("size_lots", size)
   if size > 0:
-    skew_quotes(floor_bps, size, cap, reduce_only)
+    skew_quotes(floor_bps, size, cap, int(reduce_only))
 
 # One controller update (pid_target.py: _control), from the controller's memory to its
 # new memory.  hold: braking or stopped, so the aggression is 0 and nothing is integrated.
-func control_step(time t, time day, time last, float integral, float last_error, float deriv, int hold) -> time, float, float, float, float, float:
+func control_step(time t, time day, time last, float integral, float last_error, float deriv, bool hold) -> time, float, float, float, float, float:
   if date(t) != day:
     # a new UTC day: a fresh target, a fresh integral
     day = date(t)
@@ -84,7 +84,7 @@ func control_step(time t, time day, time last, float integral, float last_error,
   float d = param("kd") * deriv
   float out = param("base_aggression") + p + ki * integral + d
   # anti-windup: don't integrate into a pinned output, nor while holding
-  int pinned = out >= 1 and error > 0 or out <= 0 and error < 0
+  bool pinned = out >= 1 and error > 0 or out <= 0 and error < 0
   if hours > 0 and not hold and not pinned:
     integral = integral + error * hours
     if ki > 0:
@@ -100,7 +100,7 @@ func control_step(time t, time day, time last, float integral, float last_error,
 func update_ms() -> int:
   return int(param("update_secs") * 1000)
 
-func valid() -> int:
+func valid() -> bool:
   if param("capital") <= 0 or param("target_pct_per_day") <= 0 or param("update_secs") <= 0:
     refuse("capital, target_pct_per_day and update_secs must be positive")
     return false

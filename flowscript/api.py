@@ -121,8 +121,6 @@ def _to_vm(v):
             raise ValueError("FlowScript times are UTC: pass a timezone-aware datetime")
         delta = v - _EPOCH
         return V.Time((delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000)
-    if isinstance(v, bool):
-        return int(v)
     return v
 
 

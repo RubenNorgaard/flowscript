@@ -241,6 +241,128 @@ state b:
         self.assertEqual(notes, [])
         self.assertEqual(flowscript.migrate(new), (new, []))
 
+    INTS = """flow old
+extern sensor() -> int
+event button(int pressed)
+int busy = 0
+int seen = 0
+int n = 0
+func ready(int k, int b) -> int:
+  return k > 2 and b == 0
+state main:
+  on button(pressed):
+    if pressed:
+      busy = 1
+    seen = seen + (n > 1)
+    if busy == 1 and ready(n, seen) == 0:
+      n = n + 1
+    if sensor():
+      busy = 0
+"""
+
+    def test_truth_ints_become_bools(self):
+        new, notes = flowscript.migrate(self.INTS)
+        self.assertIn("bool busy = false", new)
+        self.assertIn("func ready(int k, int b) -> bool:", new)
+        self.assertIn("event button(int pressed)", new)       # the host's signatures stay
+        self.assertIn("if pressed != 0:", new)                 # an int condition is compared
+        self.assertIn("busy = true", new)
+        self.assertIn("seen = seen + int(n > 1)", new)         # a truth value counted
+        self.assertIn("if busy and not ready(n, seen):", new)  # busy == 1 -> busy, f() == 0 -> not f()
+        self.assertIn("if sensor() != 0:", new)
+        self.assertIn("int seen = 0", new)                     # a counter stays int
+        self.assertTrue(any("'busy' holds only true/false" in n for n in notes), notes)
+        self.assertTrue(any("ready() returns only true/false" in n for n in notes), notes)
+        m = Machine(flowscript.compile(new), externs={"sensor": lambda: 0}).start()
+        m.send("button", 1)
+        self.assertIs(m["busy"], True)
+        self.assertEqual(flowscript.migrate(new), (new, []))   # migrating again changes nothing
+
+    THREADED = """flow t
+extern quote(float px, int reduce_only)
+event tick(float px)
+
+# state passed through functions (they can't see globals)
+int chosen = false
+int seen   = 0      # a counter
+
+func step(int chosen, int n) -> int, int:
+  if not chosen:
+    chosen = true
+  return chosen, n + 1
+
+func send(float px, int reduce):
+  if reduce:
+    quote(px, 1)
+  else:
+    quote(px, 0)
+
+state main:
+  on tick(px):
+    chosen, seen = step(chosen, seen)
+    send(px, false)
+    if chosen and (seen > 2 or px > 1.0):  # keep this comment
+      send(px, true)
+"""
+
+    def test_values_are_followed_through_functions_and_the_layout_is_kept(self):
+        new, notes = flowscript.migrate(self.THREADED)
+        old_lines, new_lines = self.THREADED.split("\n"), new.split("\n")
+        self.assertEqual(len(old_lines), len(new_lines))
+        changed = [(a, b) for a, b in zip(old_lines, new_lines) if a != b]
+        self.assertEqual(changed, [
+            ("int chosen = false", "bool chosen = false"),
+            ("func step(int chosen, int n) -> int, int:", "func step(bool chosen, int n) -> bool, int:"),
+            ("func send(float px, int reduce):", "func send(float px, bool reduce):")])
+        self.assertTrue(any("step() returns only true/false as result 1" in n for n in notes), notes)
+        self.assertTrue(any("send() takes only true/false for 'reduce'" in n for n in notes), notes)
+        sent = []
+        m = Machine(flowscript.compile(new), externs={"quote": lambda px, r: sent.append(r)}).start()
+        for _ in range(3):
+            m.send("tick", 0.5)
+        self.assertEqual(sent, [0, 0, 0, 1])          # the extern still gets ints
+
+    def test_a_restructured_program_is_printed_whole(self):
+        new, _notes = flowscript.migrate("int x\nany_state:\n  on boot:\n    if x:\n      x = 2\n")
+        self.assertIn("state main:\n  on boot:\n    if x != 0:", new)
+
+
+class Bools(unittest.TestCase):
+    SRC = """flow b
+extern fix() -> bool
+extern count() -> int
+extern show(bool b, int n)
+event button(bool pressed)
+bool last = false
+int total = 0
+state main:
+  on button(pressed):
+    last = pressed and fix()
+    total = total + count()
+    show(last, total)
+"""
+
+    def test_host_values_are_lenient(self):
+        shown = []
+        m = Machine(flowscript.compile(self.SRC), externs={
+            "fix": lambda: 7,               # an int for a bool: non-zero is true
+            "count": lambda: True,          # a bool for an int: 1
+            "show": lambda b, n: shown.append((b, n))}).start()
+        m.send("button", 1)
+        self.assertEqual(shown, [(True, 1)])
+        self.assertIs(m["last"], True)
+        m.send("button", False)
+        self.assertEqual(shown[-1], (False, 2))
+
+    def test_bool_globals_and_snapshot(self):
+        p = flowscript.compile(self.SRC)
+        m = Machine(p, externs={"fix": lambda: True, "count": lambda: 0, "show": lambda b, n: None}).start()
+        m.send("button", True)
+        snap = m.snapshot()
+        m2 = Machine(p, externs={"fix": lambda: True, "count": lambda: 0, "show": lambda b, n: None})
+        m2.restore(snap)
+        self.assertIs(m2["last"], True)
+
 
 class Svg(unittest.TestCase):
     def test_every_program_draws_valid_svg(self):

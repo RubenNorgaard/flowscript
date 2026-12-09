@@ -49,6 +49,13 @@ def _num_text(e):
     return str(v)
 
 
+def _mixed(e, child):
+    """'a or (b and c)': a chain of one logic operator inside another keeps its parentheses,
+    though precedence doesn't need them (readers expect them)."""
+    return (e["op"] in ("or", "xor") and child.get("type") == "binary" and
+            child["op"] in ("and", "xor") and child["op"] != e["op"])
+
+
 def expr_to_str(e):
     t = e["type"]
     if t == "num":
@@ -74,9 +81,9 @@ def expr_to_str(e):
         ls = expr_to_str(e["left"])
         rs = expr_to_str(e["right"])
         lmin = lvl + 1 if e["op"] in COMPARE_OPS else lvl
-        if prec(e["left"]) < lmin:
+        if prec(e["left"]) < lmin or _mixed(e, e["left"]):
             ls = "(" + ls + ")"
-        if prec(e["right"]) <= lvl:
+        if prec(e["right"]) <= lvl or _mixed(e, e["right"]):
             rs = "(" + rs + ")"
         return "%s %s %s" % (ls, e["op"], rs)
     raise ValueError("unknown expression type %r" % t)
@@ -85,13 +92,17 @@ def expr_to_str(e):
 class Printer:
     def __init__(self):
         self.lines = []
+        self.tags = []          # per line: the source line of the node it prints (None: unknown)
+        self.cur = None
 
     def emit(self, depth, text):
         self.lines.append(INDENT * depth + text if text else "")
+        self.tags.append(self.cur)
 
     def blank(self):
         if self.lines and self.lines[-1] != "":
             self.lines.append("")
+            self.tags.append(None)
 
     def note(self, depth, node):
         n = node.get("note")
@@ -133,6 +144,7 @@ class Printer:
         return "\n".join(self.lines) + "\n"
 
     def item(self, d, it):
+        self.cur = it.get("line")
         t = it["type"]
         if t == "comment":
             self.note(d, {"note": it.get("text", "")})
@@ -187,6 +199,7 @@ class Printer:
             self.emit(d, "pass")
 
     def stmt(self, d, s):
+        self.cur = s.get("line")
         t = s["type"]
         if t == "comment":
             self.note(d, {"note": s.get("text", "")})
@@ -205,9 +218,11 @@ class Printer:
             self.emit(d, expr_to_str(s))
         elif t == "if":
             for i, br in enumerate(s["branches"]):
+                self.cur = s.get("line") if i == 0 else br["cond"].get("line")
                 self.emit(d, ("if " if i == 0 else "elif ") + expr_to_str(br["cond"]) + ":")
                 self.block(d + 1, br.get("body", []))
             if s.get("else_body") is not None:
+                self.cur = None
                 self.emit(d, "else:")
                 self.block(d + 1, s["else_body"])
         elif t == "while":

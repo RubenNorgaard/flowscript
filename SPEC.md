@@ -1,4 +1,4 @@
-# FlowScript — Language & Bytecode Specification (v5)
+# FlowScript — Language & Bytecode Specification (v6)
 
 FlowScript is a small, event-driven scripting language for describing the *internal
 flow* of a larger system. The host system (firmware written in C, a Python service, …)
@@ -7,7 +7,7 @@ compiled to compact bytecode and downloaded to the device.
 
 Design goals, in priority order:
 
-1. **Fast to learn** – a small set of keywords, four value types, no memory management.
+1. **Fast to learn** – a small set of keywords, five value types, no memory management.
 2. **Fast to execute** – stack VM, 1-byte opcodes, no heap: strings live in a fixed
    pool inside the VM.
 3. **Fast to visualize** – every statement is exactly one flowchart node, every
@@ -35,6 +35,11 @@ deployed. 0.8 adds `fsd`, a daemon that runs many programs and binds their exter
 kinds a profile gives (FSD.md). 0.9 adds profiles of recorded runs (`flowscript profile`)
 and the device runtime: one program on an ESP32 board, deployed and configured over its
 console (FSD.md section 7, esp/). None of these change the language or the image format.
+v6 (0.10) adds the type **`bool`** (3): `true` and `false`, what comparisons and `and`/`or`/
+`xor`/`not` give, and the only thing a condition takes. An int is no longer a truth value
+(`if count:` is now `if count != 0:`), and a bool is not a number (`int(b)` gives 0 or 1).
+`flowscript migrate` rewrites older scripts. Images are format 6 (8); the VMs still load
+and run format-5 images as before, where comparisons give ints.
 
 ---
 
@@ -48,11 +53,11 @@ extern gps_speed() -> int
 extern send_position(int mode)
 extern led(int color)
 
-event ignition(int active)
+event ignition(bool active)
 timer report
 
 const LIMIT = 90
-int overspeed = 0
+bool overspeed = false
 
 initial state parked:
   on enter:
@@ -69,7 +74,7 @@ state driving:
 
   on report:
     if gps_speed() > LIMIT and not overspeed:
-      overspeed = 1
+      overspeed = true
       send_position(2)
     else:
       send_position(1)
@@ -102,32 +107,37 @@ state driving:
 * Integers: `123`, `0x7F`, `0b1010`, `1_000_000`. Optional **time unit** suffix:
   `ms` (×1), `s` (×1000), `min` (×60000), `h` (×3600000). `30s` is the integer `30000`.
 * Floats: `1.5`, `0.25`, `2.0e-3`, `1e6` (a digit before the point; no time units).
-* `true` = 1, `false` = 0 (ints).
+* `true` and `false` are the two `bool` values.
 * String literals `"..."` (with `\n \t \" \\` escapes) are `str` values.
 * `->` introduces a return type.
 
-Keywords: `flow version extern event timer const int float str time func on state initial
+Keywords: `flow version extern event timer const int float bool str time func on state initial
 pass if elif else while goto_state raise_event start every stop return and or xor not true false`.
 `param` and `require` are declarations only at the start of a top-level line, and `in`
 only after a parameter's default (4.5); elsewhere the three words stay usable as names
 (an existing `extern param(str name) -> float` still compiles). `..` separates the bounds
 of a parameter's range (`in 1..3600`); a number directly before it ends there (`1..3600`
 is `1`, `..`, `3600`).
-`int`, `float`, `str` and `time` also name the conversion functions (`float(n)`).
+`int`, `float`, `str` and `time` also name the conversion functions (`float(n)`); there is
+no `bool()` (compare instead: `n != 0`).
 
 ## 3. Values
 
-Every value has one of four types, known at compile time:
+Every value has one of five types, known at compile time:
 
 | Type | Values | Literals |
 |---|---|---|
-| `int` | 32-bit signed integer, wrap-around arithmetic | `42`, `0x7F`, `30s`, `true` |
+| `int` | 32-bit signed integer, wrap-around arithmetic | `42`, `0x7F`, `30s` |
+| `bool` | `true` or `false` | `true`, `false` |
 | `float` | IEEE 754 double | `2.5`, `1e-3` |
 | `str` | immutable byte string (UTF-8 by convention), at most `FS_STR_LEN` bytes at run time | `"text"` |
 | `time` | instant in UTC: milliseconds since 1970-01-01T00:00:00Z (int64), proleptic Gregorian calendar | `time(2026, 11, 1)`, `time("2026-11-01T12:00:00Z")` |
 
-* Booleans are ints (0 = false, anything else = true; comparisons produce 0/1). A
-  condition (`if`, `while`, `and`/`or`/`xor`/`not`) must be an int: write `x != 0.0`.
+* bool: comparisons and `and`/`or`/`xor`/`not` give a bool, and a condition (`if`,
+  `while`, `require`, the operands of `and`/`or`/`xor`/`not`) must be one: write
+  `if count != 0:`, not `if count:`. Bools compare with `==` and `!=` only. A bool is not a
+  number and nothing converts implicitly: `int(b)` gives 1 or 0 (`n = n + int(a > b)`).
+  `str(b)` is `"true"` or `"false"`.
 * int: division and modulo truncate toward zero (C semantics); division by zero is a fault.
   Shift counts are masked with `& 31`; `>>` is arithmetic.
 * float: IEEE arithmetic, no faults (`1.0 / 0` is `inf`, `0.0 / 0` is `nan`); `%` is C `fmod`.
@@ -139,7 +149,7 @@ Every value has one of four types, known at compile time:
 * time: `time + int`, `int + time` and `time - int` (milliseconds) give a time;
   `time - time` gives the difference in ms as an int, saturated to the int range (about
   ±24.8 days; use `float(t2) - float(t1)` seconds for longer spans). Times compare.
-* Every type has a zero value — `0`, `0.0`, `""`, `time(1970, 1, 1)` — used for variables
+* Every type has a zero value — `0`, `0.0`, `false`, `""`, `time(1970, 1, 1)` — used for variables
   declared without a value, missing event arguments and stubbed externs.
 
 ### 3.1 Text
@@ -147,6 +157,7 @@ Every value has one of four types, known at compile time:
 `str(x)` and the trace/debugger format are the same for both VMs:
 
 * int: decimal (`-12`).
+* bool: `true`, `false`.
 * float: 15 significant digits, trailing zeros removed; positional when the decimal exponent
   is in [-4, 15) (`0.1`, `2.5`, `100.0`, `0.0001`), else scientific (`1e+20`, `1.5e-07`);
   `nan`, `inf`, `-inf`, `-0.0`. The digits are computed with exact powers of ten (10^0..10^22)
@@ -165,8 +176,9 @@ digits). Anything else faults with 13.
 | Function | Result |
 |---|---|
 | `int(float)`, `int(str)` | truncated / parsed int |
+| `int(bool)` | 1 for `true`, 0 for `false` |
 | `float(int)`, `float(str)`, `float(time)` | float (`float(time)` = seconds since 1970) |
-| `str(int)`, `str(float)`, `str(time)` | text (3.1); `str(str)` is the string itself |
+| `str(int)`, `str(bool)`, `str(float)`, `str(time)` | text (3.1); `str(str)` is the string itself |
 | `time(str)`, `time(y, m, d)`, `time(y, m, d, h, mi, s)` | a time (years 1–9999; fault 13 if invalid) |
 | `now()` | the host clock (0 = 1970-01-01 without one) |
 | `date(t)` | `t` at 00:00 UTC of its day |
@@ -488,7 +500,8 @@ Precedence, lowest first:
 | 12 | unary `-` `~` | |
 | 13 | literals, names, calls, `( … )` | |
 
-`and` / `or` short-circuit. `not`, `and`, `or`, `xor` always produce 0 or 1.
+`and` / `or` short-circuit. `not`, `and`, `or`, `xor` take and give bools; the comparisons
+give bools. Arithmetic and bitwise operators do not take bools.
 
 In the flowchart, the condition of a decision/loop is split at `and/or/xor/not` into a
 gate tree; everything below that level (e.g. `gps_speed() > LIMIT`) is a leaf box.
@@ -588,10 +601,13 @@ queue-full fault raised outside a handler (host `post`/`tick`) and for fault 9.
 ### 7.1 Values in the VM and strings
 
 Every stack slot, global and event argument holds a typed value (a type tag plus 8
-bytes). The VM checks the tags it depends on: conditions and timer durations must be
-ints, an extern's arguments must have its declared types, an extern's result must have
-its return type (an int is accepted for a float; for a str the host may return a C
-string, which is copied), arithmetic operands must match. A mismatch is fault 10.
+bytes). The VM checks the tags it depends on: conditions must be bools (in a format-5
+image: ints), timer durations ints, an extern's arguments must have its declared types,
+an extern's result must have its return type, arithmetic operands must match. A mismatch
+is fault 10. Where a value comes from the host (an extern's result, a posted event's
+argument, a parameter) the VM converts what is unambiguous: an int for a float; an int for
+a bool (non-zero is true) and a bool for an int (1/0), so hosts whose language has no bool
+keep working; for a str the host may return a C string, which is copied.
 Compiled code never mismatches; the checks keep a corrupt image or a wrong host function
 from being misread.
 
@@ -672,7 +688,7 @@ can point straight into the buffer.
 ```
 Header (40 bytes)
   0  u8[4]  magic "FSB1"
-  4  u16    format version (5)
+  4  u16    format version (6; format 5 is still loaded, see below)
   6  u16    flags            bit0: debug section present
                               bit1: needs float values     (refused by FS_NO_FLOAT builds)
                               bit2: needs time values      (refused by FS_NO_TIME builds)
@@ -704,8 +720,9 @@ Sections, in this order, immediately after the header:
   params    n_params  × { u16 name; u16 help (0xFFFF = none); u8 flags (bit0: has a range);
                           u8[3] reserved; 8 bytes lo; 8 bytes hi }
   rules     n_rules   × { u16 message }
-  externs   n_externs × { u16 name; u8 argc; u8 return type; u32 parameter types }
-  events    n_events  × { u16 name; u8 argc; u8 reserved; u16 parameter types }
+  externs   n_externs × { u16 name; u8 argc; u8 return type; u32 parameter types;
+                          u32 bool mask }
+  events    n_events  × { u16 name; u8 argc; u8 bool mask; u16 parameter types }
   states    n_states  × { u16 name }
   timers    n_timers  × { u16 event }
   funcs     n_funcs   × { u16 name; u8 argc; u8 nlocals; u16 code_offset }
@@ -721,15 +738,22 @@ Parameter `p` is global `p` (`n_params <= n_globals`): its type and default are 
 global's type and initial value; `lo` and `hi` are encoded like a global's value. A
 parameter's name is in the string table also without the debug section (the host sets
 parameters by name). The check routine runs like a handler with `argc` 0 and `nlocals` 0
-(its locals are pushed by its own code) and ends with `RET` of an int (4.5). Each timer
+(its locals are pushed by its own code) and ends with `RET` of a bool (4.5; format 5: an int). Each timer
 owns one event (named like the timer). The code size is limited to 64 KiB (jump targets
 are absolute `u16`).
 
-Type codes: 0 int, 1 float, 2 str, 3 time; an extern's return type 4 = returns nothing.
-Parameter types are packed 2 bits each, the first parameter in the lowest bits (externs
-up to 16 parameters, events up to 8). A global's 8 bytes are an i64 for int (the low
-32 bits are used) and time, an IEEE double for float, and the string-table index for
-str. Strings may hold any bytes (constant folding can produce non-UTF-8).
+Type codes: 0 int, 1 float, 2 str, 3 time, 5 bool; an extern's return type 4 = returns
+nothing. Parameter types are packed 2 bits each, the first parameter in the lowest bits
+(externs up to 16 parameters, events up to 8); a bool parameter is the bit of its
+position in the bool mask (its 2 bits are 0). A global's 8 bytes are an i64 for int (the
+low 32 bits are used) and time, an IEEE double for float, 0 or 1 for bool, and the
+string-table index for str. Strings may hold any bytes (constant folding can produce
+non-UTF-8). A bool parameter has no range.
+
+**Format 5** images (0.6 to 0.9) have no bool: no bool masks (an extern entry is 8
+bytes, an event's mask byte is reserved), no type 5, no `PUSHB` and no built-ins 37 and
+38. The VMs load them and run them as those versions did: comparisons, `NOT` and `BOOL`
+give int 0/1 and conditions take ints. A VM knows which it runs by the version field.
 
 ### 8.1 Instruction set
 
@@ -745,6 +769,7 @@ Every instruction is a 1-byte opcode followed by its operands.
 | DUP | 05 | – | v → v v | |
 | PUSHF | 06 | f64 | → f | float constant |
 | PUSHT | 07 | i64 | → t | time constant (ms) |
+| PUSHB | 08 | u8 | → b | bool constant (0: false, else true) |
 | LOADG | 10 | u16 | → v | global |
 | STOREG | 11 | u16 | v → | |
 | LOADL | 12 | u8 | → v | local (frame relative) |
@@ -755,12 +780,12 @@ Every instruction is a 1-byte opcode followed by its operands.
 | BNOT | 29 | – | a → r | int |
 | SHL SHR | 2A 2B | – | a b → r | ints |
 | CONCAT | 2C | – | a b → s | two strs → a new string (slot) |
-| EQ NE LT LE GT GE | 30–35 | – | a b → 0/1 | two values of one type (str: bytewise) |
-| NOT | 36 | – | a → 0/1 | int |
-| BOOL | 37 | – | a → 0/1 | int, `a != 0` |
+| EQ NE LT LE GT GE | 30–35 | – | a b → b | two values of one type (str: bytewise; bool: EQ NE only) |
+| NOT | 36 | – | a → b | bool or int, `not a` |
+| BOOL | 37 | – | a → b | bool or int, `a != 0` |
 | JMP | 40 | u16 | – | absolute |
-| JZ | 41 | u16 | v → | jump if v == 0 (int) |
-| JNZ | 42 | u16 | v → | jump if v != 0 (int) |
+| JZ | 41 | u16 | v → | jump if v is false (bool, or int 0) |
+| JNZ | 42 | u16 | v → | jump if v is true (bool, or int non-zero) |
 | CALL | 50 | u16 | args → result | user function |
 | RET | 51 | – | v → | return v (ends handler at base frame) |
 | RET0 | 52 | – | – | return 0 |
@@ -772,6 +797,7 @@ Every instruction is a 1-byte opcode followed by its operands.
 | TSTART | 62 | u16 | ms → | one-shot timer (int ms) |
 | TEVERY | 63 | u16 | ms → | periodic timer (int ms) |
 
+A result shown as `b` is a bool in a format-6 image and int 0/1 in a format-5 one.
 Operand types other than those listed fault with 10. An int is promoted to float by
 `BUILTIN 0` (`float(int)`); the compiler emits a small integral float constant as
 `PUSH8`/`PUSH` + `BUILTIN 0` (4–7 bytes instead of 9).
@@ -837,7 +863,7 @@ queued events, timers being stopped). Taking one while busy is an error (`FS_ERR
 
 ```
 u8[4] "FSNP"   u16 version (1)   u32 image hash   i16 state (-1: none)   u16 n_globals
-n_globals × { u8 type, value }   int: i32   float: f64   time: i64 ms
+n_globals × { u8 type, value }   int: i32   float: f64   time: i64 ms   bool: u8 0/1
                                  str: u8 kind: 0 empty | 1 image string, u16 index |
                                                2 run-time string, u16 len, bytes
 u16 n_timers
@@ -859,7 +885,7 @@ of frames, each `varint length` followed by that many bytes: `u8 tag`, then the 
 `varint` is LEB128 (7 bits a byte, low first, bit 7 = more); `zigzag` maps signed to
 unsigned (0, -1, 1, -2 … → 0, 1, 2, 3 …). Inside frames a value is encoded by the type
 the image declares for it, without a tag: int zigzag varint, float f64, time zigzag
-varint (ms), str varint length + bytes.
+varint (ms), str varint length + bytes, bool one byte (0 or 1).
 
 | tag | frame | payload | when |
 |---|---|---|---|
@@ -943,15 +969,18 @@ the value as in 10.2. Values of globals carry no tag: the header declares their 
 
 | tag | frame | payload |
 |---|---|---|
-| 16 | START | header: `u8` version (1), text program name, varint program version, `u32` image hash (informational), varint n_globals, n_globals × `u8` type, text current state (empty: none), the globals' values |
+| 16 | START | header: `u8` version (2), text program name, varint program version, `u32` image hash (informational), varint n_globals, n_globals × `u8` type, text current state (empty: none), the globals' values |
 | 17 | KEYFRAME | as START: a full picture where a viewer can join |
 | 18 | STATE | text: the state just entered |
 | 19 | GLOBALS | varint n, n × { varint index, value } in increasing index order |
 | 20 | HANDLER | text state, text event (the handler's), varint n, n × tagged argument |
 | 21 | LOG | `u8` level, text template, varint n, n × tagged value |
 | 22 | EMIT | text event, varint n, n × tagged argument (`raise_event`) |
-| 23 | CALL | text extern, varint n, n × tagged argument, then the result: a tagged value; `4` (the extern returns nothing); or `5`, varint fault, and for fault 11/12 of a str extern the refused text |
+| 23 | CALL | text extern, varint n, n × tagged argument, then the result: a tagged value; `4` (the extern returns nothing); or `6`, varint fault, and for fault 11/12 of a str extern the refused text |
 | 24 | FAULT | varint code, text state, text event (of the handler it aborted; empty outside one), zigzag pc |
+
+Version 2 (0.10) added bool values (type 5) and moved CALL's refused marker from `5` to
+`6`; a reader accepts version 1 streams, where the marker is `5` and there are no bools.
 
 When they are written:
 

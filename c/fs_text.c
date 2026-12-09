@@ -110,8 +110,20 @@ static int parse_i64(const char *s, int64_t *out)
 int fst_parse_value(int t, const char *text, char *buf, int size, fs_value *out)
 {
     switch (t) {
+    case FS_BOOL:               /* (a host may give 1/0 for a bool, as in the C API) */
+        if (!strcmp(text, "true") || !strcmp(text, "1"))
+            *out = fs_bool(1);
+        else if (!strcmp(text, "false") || !strcmp(text, "0"))
+            *out = fs_bool(0);
+        else
+            return -1;
+        return 0;
     case FS_INT: {
         int64_t v;
+        if (!strcmp(text, "true") || !strcmp(text, "false")) {
+            *out = fs_int(text[0] == 't');
+            return 0;
+        }
         if (parse_i64(text, &v) || v < INT32_MIN || v > INT32_MAX)
             return -1;
         *out = fs_int((int32_t)v);

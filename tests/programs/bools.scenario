@@ -1,0 +1,19 @@
+# bool values: events, parameters, externs answering bool
+extern door_open true
+extern level 4
+post door true
+post door true
+post check
+params limit 6
+params armed true limit 6
+post door false
+post door true
+snapshot
+post door true
+restore
+post door false
+extern door_open true
+post check
+extern door_open false
+post check
+params armed false

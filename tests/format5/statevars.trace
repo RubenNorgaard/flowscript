@@ -1,0 +1,17 @@
+state a
+call log("a",8)
+call log("a",11)
+state b
+call log("b enter",100)
+call log("b",101)
+state a
+call log("a",8)
+state b
+call log("b enter",100)
+call log("b",101)
+global[0] = 6
+global[1] = 2
+global[2] = 101
+global[0] = 6
+global[1] = 2
+global[2] = 101

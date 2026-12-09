@@ -54,7 +54,7 @@ const Edit = (function () {
   const nid = () => tmpId--;
   const num = (v) => ({ id: nid(), type: "num", line: 0, value: v, text: String(v) });
   const nameE = (n) => ({ id: nid(), type: "name", line: 0, name: n });
-  const boolE = (v) => ({ id: nid(), type: "bool", line: 0, value: v ? 1 : 0 });
+  const boolE = (v) => ({ id: nid(), type: "bool", line: 0, value: !!v });
   const decls = (t) => App.ast().items.filter((i) => i.type === t);
   function uniqueName(base) {
     const used = new Set();
@@ -62,10 +62,11 @@ const Edit = (function () {
     for (let i = 1; ; i++) if (!used.has(base + i)) return base + i;
   }
 
-  const TYPES = ["int", "float", "str", "time"];
+  const TYPES = ["int", "float", "bool", "str", "time"];
   // a literal of the zero value of a type, for new call/raise_event arguments
   function zeroOf(t) {
     if (t === "float") return { id: nid(), type: "num", line: 0, value: 0, text: "0.0" };
+    if (t === "bool") return boolE(false);
     if (t === "str") return { id: nid(), type: "str", line: 0, value: "" };
     if (t === "time") return { id: nid(), type: "callx", line: 0, name: "time", args: [1970, 1, 1].map((v) => ({ id: nid(), type: "num", line: 0, value: v, text: String(v) })) };
     return num(0);
@@ -230,7 +231,7 @@ const Edit = (function () {
     let title = n.type;
     switch (n.type) {
       case "assign": title = "Process (assignment)"; f.push(field("variable", "target", n.target), field("value", "value", S(n.value))); break;
-      case "local": title = "Local variable"; f.push(field("type", "vtype", n.vtype || "int", "select", TYPES), field("name", "name", n.name), field("initial value (empty: 0, 0.0, \"\" or 1970-01-01)", "value", n.value ? S(n.value) : "")); break;
+      case "local": title = "Local variable"; f.push(field("type", "vtype", n.vtype || "int", "select", TYPES), field("name", "name", n.name), field("initial value (empty: 0, 0.0, false, \"\" or 1970-01-01)", "value", n.value ? S(n.value) : "")); break;
       case "call": title = "Call"; f.push(field("function", "name", n.name, "select", callables.includes(n.name) ? callables : [n.name].concat(callables)), field("arguments (comma separated)", "args", listStr(n.args))); break;
       case "if":
         title = "Decision";
@@ -331,7 +332,7 @@ const Edit = (function () {
     if (!t) return out;
     for (const part of t.split(",")) {
       const w = part.trim().split(/\s+/);
-      if (w.length !== 2 || !TYPES.includes(w[0])) throw new Error(`write each parameter as 'type name' (int, float, str or time): '${part.trim()}'`);
+      if (w.length !== 2 || !TYPES.includes(w[0])) throw new Error(`write each parameter as 'type name' (int, float, bool, str or time): '${part.trim()}'`);
       out.ptypes.push(w[0]);
       out.params.push(checkName(w[1], "parameter name"));
     }
@@ -436,7 +437,7 @@ const Edit = (function () {
         Object.assign(n, typedParams(val("params")));
         if (n.type === "func") {
           const r = val("returns").split(",").map((t) => t.trim()).filter(Boolean);
-          r.forEach((t) => { if (!TYPES.includes(t)) throw new Error("unknown type '" + t + "' (int, float, str, time)"); });
+          r.forEach((t) => { if (!TYPES.includes(t)) throw new Error("unknown type '" + t + "' (int, float, bool, str, time)"); });
           n.returns = r.length ? r.join(", ") : null;
         } else n.returns = val("returns") === "nothing" ? null : val("returns");
         break;

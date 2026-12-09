@@ -1,25 +1,36 @@
 flow blink
-# Blink the RGB LED; the BOOT button toggles between red and green.  Deploy another script with
+
+# Blink the LED; the BOOT button toggles between red and green (on a board with an RGB LED).
+# Deploy another script with
 #   flowscript device --port /dev/ttyACM0 deploy app.fs --board esp32c6-devkitc-1
 param int period = 500 in 50..5000
+
 extern led(int r, int g, int b)
-event button(int pressed)
+
+event button(bool pressed)
+
 timer t
-int lit = 0
-int green = 0
+
+bool lit = false
+bool green = false
 
 initial state blinking:
-    on boot:
-        start t every period
-    on params:
-        start t every period
-    on t:
-        lit = 1 - lit
-        if green:
-            led(0, lit * 40, 0)
-        else:
-            led(lit * 40, 0, 0)
-    on button(pressed):
-        if pressed:
-            green = 1 - green
-            info "colour {green}"
+  on boot:
+    start t every period
+
+  on params:
+    start t every period
+
+  on t:
+    lit = not lit
+    if not lit:
+      led(0, 0, 0)
+    elif green:
+      led(0, 40, 0)
+    else:
+      led(40, 0, 0)
+
+  on button(pressed):
+    if pressed:
+      green = not green
+      info "green {green}"

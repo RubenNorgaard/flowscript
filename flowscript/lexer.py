@@ -2,12 +2,12 @@
 
 KEYWORDS = {
     "flow", "version", "extern", "event", "timer", "const", "func", "on",
-    "int", "float", "str", "time",
+    "int", "float", "str", "time", "bool",
     "state", "initial", "any_state", "pass", "if", "elif", "else", "while", "goto_state", "raise_event", "start", "every",
     "stop", "return", "and", "or", "xor", "not", "true", "false",
 }
 
-TYPE_KEYWORDS = ("int", "float", "str", "time")
+TYPE_KEYWORDS = ("int", "float", "str", "time", "bool")
 
 TIME_UNITS = {"ms": 1, "s": 1000, "min": 60000, "h": 3600000}
 

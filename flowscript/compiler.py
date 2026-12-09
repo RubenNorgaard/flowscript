@@ -12,7 +12,7 @@ from .parser import parse, COMPARE_OPS
 from .bytecode import Program, OPCODES, BUILTIN_EVENTS, EV_BOOT, EV_ENTER, EV_EXIT, EV_PARAMS
 from . import intops
 from . import values as V
-from .values import INT, FLOAT, STR, TIME, TYPE_NAMES, TYPE_CODES, NONE_TYPE
+from .values import INT, FLOAT, STR, TIME, BOOL, TYPE_NAMES, TYPE_CODES, NONE_TYPE
 
 VOID = None     # the "type" of a call that returns nothing
 
@@ -92,8 +92,14 @@ class Label:
 
 
 class Compiler:
-    def __init__(self, ast):
+    def __init__(self, ast, coerce=False):
         self.ast = ast
+        # coerce (flowscript migrate): rewrite int conditions to 'x != 0' and truth values used
+        # as numbers to 'int(x)' in the AST, instead of refusing them; the rewritten nodes
+        # are in self.coerced
+        self.coerce = coerce
+        self.coerced = []
+        self.next_id = max_node_id(ast)
         self.prog = Program()
         self.dbg = DebugInfo()
         self.code = bytearray()
@@ -184,6 +190,8 @@ class Compiler:
     def push_const(self, v, node=None):
         """Push a constant value; returns the pc of the push."""
         t = V.type_of(v)
+        if t == BOOL:
+            return self.emit("PUSHB", 1 if v else 0, node)
         if t == INT:
             v = intops.wrap(v)
             return self.emit("PUSH8" if -128 <= v <= 127 else "PUSH", v, node)
@@ -205,6 +213,9 @@ class Compiler:
             return v
         if t == INT and want == FLOAT:
             return float(v)
+        if self.coerce and t == BOOL and want in (INT, FLOAT) and isinstance(node, dict):
+            self.wrap_int(node)
+            return int(v) if want == INT else float(v)
         raise self.err("%s is %s, expected %s" % (what, TYPE_NAMES[t], TYPE_NAMES[want]), node)
 
     # -- declarations -------------------------------------------------------------
@@ -318,8 +329,8 @@ class Compiler:
         default = self.convert_const(self.param_const(item["value"], what), t, item["value"], what)
         lo = hi = None
         if item.get("lo") is not None:
-            if t == STR:
-                raise self.err("a str parameter has no range ('%s')" % item["name"], item)
+            if t in (STR, BOOL):
+                raise self.err("a %s parameter has no range ('%s')" % (TYPE_NAMES[t], item["name"]), item)
             lo = self.convert_const(self.param_const(item["lo"], "the range of '%s'" % item["name"]), t,
                                     item["lo"], "the lower bound of '%s'" % item["name"])
             hi = self.convert_const(self.param_const(item["hi"], "the range of '%s'" % item["name"]), t,
@@ -444,7 +455,7 @@ class Compiler:
             v = e["value"]
             return v if isinstance(v, float) else intops.wrap(v)
         if t == "bool":
-            return intops.wrap(e["value"])
+            return bool(e["value"])
         if t == "str":
             return V.Str(e["value"])
         if t == "name":
@@ -458,6 +469,8 @@ class Compiler:
             vt = V.type_of(v)
             if e["op"] == "-" and vt == FLOAT:
                 return -v
+            if e["op"] == "not":
+                return (not v) if vt == BOOL else None
             if vt != INT:
                 return None          # a type error: reported when compiled
             return intops.UNARY[e["op"]](v)
@@ -471,7 +484,9 @@ class Compiler:
             op = e["op"]
             ta, tb = V.type_of(a), V.type_of(b)
             if op in ("and", "or", "xor"):
-                return intops.BINARY[op](a, b) if ta == tb == INT else None
+                if not ta == tb == BOOL:
+                    return None
+                return (a and b) if op == "and" else (a or b) if op == "or" else (a != b)
             rt = V.binary_type(op, ta, tb)
             if rt is None:
                 return None
@@ -969,7 +984,7 @@ class Compiler:
         if t == "num":
             return FLOAT if isinstance(e["value"], float) else INT
         if t == "bool":
-            return INT
+            return BOOL
         if t == "str":
             return STR
         if t == "name":
@@ -983,25 +998,88 @@ class Compiler:
             return ret
         if t == "unary":
             ot = self.value_type(e["operand"])
+            if e["op"] == "not":
+                if ot == INT and self.coerce:          # not x  ->  x == 0
+                    inner = e["operand"]
+                    e.update({"type": "binary", "op": "==", "left": inner,
+                              "right": {"id": self.new_id(), "type": "num", "value": 0, "text": "0",
+                                        "line": e.get("line", 0)}})
+                    del e["operand"]
+                    self.coerced.append(e)
+                    return BOOL
+                if ot != BOOL:
+                    ot = self.need_bool(e["operand"], ot, "'not' needs a condition (bool)")
+                return BOOL
             if e["op"] == "-" and ot in (INT, FLOAT):
                 return ot
             if ot != INT:
-                raise self.err("'%s' needs an int operand, not %s" % (e["op"], TYPE_NAMES[ot]), e)
+                ot = self.need_number(e["operand"], ot, "'%s' needs an int operand" % e["op"])
             return INT
         if t == "binary":
             op = e["op"]
             lt, rt = self.value_type(e["left"]), self.value_type(e["right"])
             if op in ("and", "or", "xor"):
-                for side, st in ((e["left"], lt), (e["right"], rt)):
-                    if st != INT:
-                        raise self.err("'%s' needs conditions (int), not %s: compare it, e.g. x != 0"
-                                       % (op, TYPE_NAMES[st]), side)
-                return INT
+                if lt != BOOL:
+                    self.need_bool(e["left"], lt, "'%s' needs conditions (bool)" % op)
+                if rt != BOOL:
+                    self.need_bool(e["right"], rt, "'%s' needs conditions (bool)" % op)
+                return BOOL
             r = V.binary_type(op, lt, rt)
+            if r is None and self.coerce and BOOL in (lt, rt) and {lt, rt} <= {BOOL, INT, FLOAT}:
+                # a truth value used as a number (format 5 code): int(...) it
+                for side, st in (("left", lt), ("right", rt)):
+                    if st == BOOL:
+                        self.wrap_int(e[side])
+                return self.typeof(e)
             if r is None:
-                raise self.err("cannot use '%s' on %s and %s" % (op, TYPE_NAMES[lt], TYPE_NAMES[rt]), e)
+                hint = ""
+                if BOOL in (lt, rt) and {lt, rt} & {INT, FLOAT}:
+                    hint = ": a bool is true or false, not a number (int(b) gives 0 or 1)"
+                raise self.err("cannot use '%s' on %s and %s%s" % (op, TYPE_NAMES[lt], TYPE_NAMES[rt], hint), e)
             return r[0]
         raise self.err("unknown expression type '%s'" % t, e)
+
+    # -- bool checks (and, with coerce=True, the format-5 -> 6 rewrite of flowscript migrate) ----
+    def need_bool(self, e, t, msg):
+        """e (of type t) is used as a condition: an error, or with coerce, 'e != 0'."""
+        if self.coerce and t == INT:
+            self.wrap_truth(e)
+            return BOOL
+        hint = ": compare it, e.g. x != 0" if t in (INT, FLOAT) else ""
+        raise self.err("%s, not %s%s" % (msg, TYPE_NAMES[t], hint), e)
+
+    def need_number(self, e, t, msg):
+        if self.coerce and t == BOOL:
+            self.wrap_int(e)
+            return INT
+        raise self.err("%s, not %s" % (msg, TYPE_NAMES[t]), e)
+
+    def new_id(self):
+        self.next_id += 1
+        return self.next_id
+
+    def _rewrap(self, e, outer):
+        inner = dict(e)
+        e.clear()
+        e.update(outer(inner))
+        self.coerced.append(e)
+
+    def wrap_truth(self, e):
+        """e (an int) becomes 'e != 0' in place."""
+        self._rewrap(e, lambda inner: {
+            "id": self.new_id(), "type": "binary", "op": "!=", "line": inner.get("line", 0),
+            "left": inner, "right": {"id": self.new_id(), "type": "num", "value": 0, "text": "0",
+                      "line": inner.get("line", 0)}})
+
+    def wrap_int(self, e):
+        """e (a bool) becomes 'int(e)' in place (a literal true/false: 1/0)."""
+        if e.get("type") == "bool":
+            v = 1 if e["value"] else 0
+            e.update({"type": "num", "value": v, "text": str(v)})
+            self.coerced.append({"type": "callx", "line": e.get("line", 0)})
+            return
+        self._rewrap(e, lambda inner: {
+            "id": self.new_id(), "type": "callx", "name": "int", "line": inner.get("line", 0), "args": [inner]})
 
     def value_type(self, e):
         t = self.typeof(e)
@@ -1013,8 +1091,19 @@ class Compiler:
         """Compile e in value context; convert it to type `want` (int -> float) if given.
         Returns the type of the value left on the stack."""
         t = self.value_type(e)
+        if self.coerce and t == BOOL and want in (INT, FLOAT):
+            self.wrap_int(e)
+            t = INT
+        elif self.coerce and t == INT and want == BOOL:
+            self.wrap_truth(e)
+            t = BOOL
         if want is not None and t != want and not (t == INT and want == FLOAT):
-            raise self.err("%s got %s, expected %s" % (what, TYPE_NAMES[t], TYPE_NAMES[want]), e)
+            hint = ""
+            if t == INT and want == BOOL:
+                hint = ": compare it, e.g. x != 0"
+            elif t == BOOL and want in (INT, FLOAT):
+                hint = ": a bool is true or false, not a number (int(b) gives 0 or 1)"
+            raise self.err("%s got %s, expected %s%s" % (what, TYPE_NAMES[t], TYPE_NAMES[want], hint), e)
         self.track(e)
         saved = self.cur_node
         self.cur_node = e
@@ -1061,19 +1150,16 @@ class Compiler:
                 f, end = Label(), Label()
                 self.cjump(e, f, False)
                 self.cur_node = e
-                self.mark(e, self.emit("PUSH8", 1))
+                self.mark(e, self.emit("PUSHB", 1))
                 self.emit("JMP", end)
                 self.place(f)
-                self.mark(e, self.emit("PUSH8", 0))
+                self.mark(e, self.emit("PUSHB", 0))
                 self.place(end)
                 self.finish_labels([f, end])
             elif op == "xor":
                 self.expr(e["left"])
-                self.cur_node = e
-                self.emit("BOOL")
                 self.expr(e["right"])
                 self.cur_node = e
-                self.emit("BOOL")
                 self.mark(e, self.emit("NE"))
             else:
                 rt, pl, pr = V.binary_type(op, self.value_type(e["left"]), self.value_type(e["right"]))
@@ -1136,6 +1222,8 @@ class Compiler:
             if hit is None:
                 if name in V.LOG_LEVELS:
                     raise self.err("to log, write %s \"message {value}\" without parentheses" % name, e)
+                if name == "bool":
+                    raise self.err("there is no bool(): compare instead, e.g. x != 0", e)
                 raise self.err("unknown function '%s' (declare host functions with 'extern %s(...)')" % (name, name), e)
             return ("BUILTIN", hit[0], hit[1], hit[2])
         if len(args) != argc:
@@ -1160,9 +1248,8 @@ class Compiler:
         """Compile a condition: jump to label if truth(e) == jump_if, else fall through."""
         self.track(e)
         ct = self.value_type(e)
-        if ct != INT:
-            raise self.err("a condition must be an int (true/false), not %s: compare it, e.g. x != 0"
-                           % TYPE_NAMES[ct], e)
+        if ct != BOOL:
+            self.need_bool(e, ct, "a condition must be a bool (true or false)")
         t = e["type"]
         folded = self.try_fold(e)
         if folded is not None:
@@ -1188,6 +1275,21 @@ class Compiler:
             return
         self.expr(e)
         self.emit("JNZ" if jump_if else "JZ", label, e)
+
+
+def max_node_id(node):
+    """The largest node "id" in an AST (new nodes get ids above it)."""
+    best = 0
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, dict):
+            if isinstance(n.get("id"), int):
+                best = max(best, n["id"])
+            stack.extend(n.values())
+        elif isinstance(n, list):
+            stack.extend(n)
+    return best
 
 
 def compile_ast(ast):

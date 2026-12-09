@@ -276,7 +276,7 @@ class Parser:
             return self.parse_require()
         self.var_hint()
         if t.kind != "KW":
-            raise self.error("expected a declaration (extern, event, timer, const, int/float/str/time "
+            raise self.error("expected a declaration (extern, event, timer, const, int/float/bool/str/time "
                              "variable, func, state, initial state, any_state)")
         kw = t.value
         if kw in TYPE_KEYWORDS:
@@ -374,7 +374,7 @@ class Parser:
                     n["vars"].append(self.attach(self.parse_decl("var"), note))
                     continue
                 if not self.is_kw("on"):
-                    raise self.error("only variables (int/float/str/time) and 'on' handlers are allowed inside a state")
+                    raise self.error("only variables (int/float/bool/str/time) and 'on' handlers are allowed inside a state")
                 n["handlers"].append(self.attach(self.parse_handler(), note))
             return n
         raise self.error("unexpected '%s' at top level" % kw)
@@ -667,7 +667,7 @@ class Parser:
             return self.node("str", t, value=t.value)
         if t.kind == "KW" and t.value in ("true", "false"):
             self.advance()
-            return self.node("bool", t, value=1 if t.value == "true" else 0)
+            return self.node("bool", t, value=t.value == "true")
         if t.kind == "NAME":
             self.advance()
             if self.is_op("("):

@@ -21,7 +21,7 @@ FSD = os.path.join(C, "fsd-asan")
 SRC = '''flow maker
 param float size = 1.0 in 0.1..10.0
 require size < 5.0 or fair_ok: "big sizes need fair_ok"
-param int fair_ok = 0
+param bool fair_ok = false
 extern fair() -> float
 extern quote(int side, float price, float size)
 extern mem(int i) -> float
@@ -152,7 +152,7 @@ class Lifecycle(FsdTest):
         self.assertEqual(self.c.start("m"), "boot")
         st = self.c.status("m")
         self.assertEqual((st["run"], st["clock"], st["state"], st["program"]), ("running", "external", "idle", "maker"))
-        self.assertEqual(st["params"], {"size": 1.0, "fair_ok": 0})
+        self.assertEqual(st["params"], {"size": 1.0, "fair_ok": False})
         self.assertEqual(st["externs"], {"fair": "read", "quote": "action", "mem": "store", "set_mem": "store",
                                          "clamp": "pure", "random_int": "pure"})
         self.assertEqual(self.c.source("m"), SRC)
@@ -199,10 +199,10 @@ class Lifecycle(FsdTest):
             self.c.params("m", size=6.0)
         self.assertEqual(cm.exception.code, "rule")
         self.assertIn("big sizes need fair_ok", cm.exception.message)
-        self.c.params("m", size=6.0, fair_ok=1)                 # atomic: together they keep the rule
+        self.c.params("m", size=6.0, fair_ok=True)                 # atomic: together they keep the rule
         with self.assertRaises(FsdError) as cm:
             self.c.params("m", nope=1)
-        self.assertEqual(self.c.status("m")["params"], {"size": 6.0, "fair_ok": 1})
+        self.assertEqual(self.c.status("m")["params"], {"size": 6.0, "fair_ok": True})
 
     def test_remove(self):
         self.deploy()

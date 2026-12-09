@@ -25,36 +25,36 @@ func down(int n) -> int:
   return 0
 
 func lots() -> int:
-  int l00 = 0
-  int l01 = 0
-  int l02 = 0
-  int l03 = 0
-  int l04 = 0
-  int l05 = 0
-  int l06 = 0
-  int l07 = 0
-  int l08 = 0
-  int l09 = 0
-  int l10 = 0
-  int l11 = 0
-  int l12 = 0
-  int l13 = 0
-  int l14 = 0
-  int l15 = 0
-  int l16 = 0
-  int l17 = 0
-  int l18 = 0
-  int l19 = 0
-  int m00 = 0
-  int m01 = 0
-  int m02 = 0
-  int m03 = 0
-  int m04 = 0
-  int m05 = 0
-  int m06 = 0
-  int m07 = 0
-  int m08 = 0
-  int m09 = 0
+  bool l00 = false
+  bool l01 = false
+  bool l02 = false
+  bool l03 = false
+  bool l04 = false
+  bool l05 = false
+  bool l06 = false
+  bool l07 = false
+  bool l08 = false
+  bool l09 = false
+  bool l10 = false
+  bool l11 = false
+  bool l12 = false
+  bool l13 = false
+  bool l14 = false
+  bool l15 = false
+  bool l16 = false
+  bool l17 = false
+  bool l18 = false
+  bool l19 = false
+  bool m00 = false
+  bool m01 = false
+  bool m02 = false
+  bool m03 = false
+  bool m04 = false
+  bool m05 = false
+  bool m06 = false
+  bool m07 = false
+  bool m08 = false
+  bool m09 = false
   return 7
 
 func lots_rec(int n) -> int:
@@ -76,7 +76,7 @@ state main:
 
   on spin:
     counter = 0
-    while 1:
+    while 1 != 0:
       counter = counter + 1
 
   # a loop that just fits into the budget of 10000 instructions

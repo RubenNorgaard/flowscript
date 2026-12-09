@@ -1,0 +1,8 @@
+call log(1) -> 0
+fault 3 at 11
+state first
+call log(10) -> 0
+call log(11) -> 0
+call log(11) -> 0
+call log(11) -> 0
+global[0] = 0

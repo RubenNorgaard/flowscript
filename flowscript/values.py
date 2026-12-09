@@ -1,10 +1,11 @@
-"""Typed values: int, float, str and time. Shared by the compiler (constant folding), the
+"""Typed values: int, float, str, time and bool. Shared by the compiler (constant folding), the
 reference VM and the trace format; c/flowscript.c implements the same rules bit for bit.
 
     int    32-bit signed, wrap-around (intops.py)
     float  IEEE 754 double
     str    immutable byte string (UTF-8 by convention), at most STR_LEN bytes at run time
     time   milliseconds since 1970-01-01T00:00:00Z (int64, UTC, proleptic Gregorian)
+    bool   true or false (Python bool)
 
 Text conversions (str(x), float(s), time(s), the trace format) are defined here with
 plain integer/double arithmetic so that both VMs produce identical text without a C
@@ -19,9 +20,10 @@ import struct
 from .intops import wrap
 
 INT, FLOAT, STR, TIME = 0, 1, 2, 3
-TYPE_NAMES = ["int", "float", "str", "time"]
-TYPE_CODES = {n: i for i, n in enumerate(TYPE_NAMES)}
 NONE_TYPE = 4                      # "returns nothing" in the extern table
+BOOL = 5                           # (image format 6)
+TYPE_NAMES = ["int", "float", "str", "time", "nothing", "bool"]
+TYPE_CODES = {"int": INT, "float": FLOAT, "str": STR, "time": TIME, "bool": BOOL}
 
 DAY_MS = 86400000
 STR_LEN = 64                       # default max bytes of a run-time string (FS_STR_LEN)
@@ -83,7 +85,9 @@ def wrap64(v):
 
 
 def type_of(v):
-    if isinstance(v, bool) or isinstance(v, int):
+    if isinstance(v, bool):
+        return BOOL
+    if isinstance(v, int):
         return INT
     if isinstance(v, float):
         return FLOAT
@@ -95,7 +99,7 @@ def type_of(v):
 
 
 def zero(t):
-    return [0, 0.0, Str(b""), Time(0)][t]
+    return False if t == BOOL else [0, 0.0, Str(b""), Time(0)][t]
 
 
 # ---- floats -----------------------------------------------------------------------------
@@ -455,6 +459,8 @@ def show(v):
         return fmt_float(v)
     if t == STR:
         return quote(v.b)
+    if t == BOOL:
+        return "true" if v else "false"
     return fmt_time(v.ms)
 
 
@@ -580,6 +586,10 @@ def unquote(text):
 def parse_literal(t, text):
     """A value of type t from its text (scenario files, debugger). Raises ValueError."""
     text = text.strip()
+    if t == BOOL:
+        if text in ("true", "false"):
+            return text == "true"
+        raise ValueError("not a bool: %r (true or false)" % text)
     if t == INT:
         v = int(text, 0)
         return wrap(v)
@@ -628,13 +638,13 @@ _CMP = {"==": lambda a, b: a == b, "!=": lambda a, b: a != b, "<": lambda a, b: 
 
 
 def fcompare(op, a, b):
-    return int(_CMP[op](a, b))
+    return bool(_CMP[op](a, b))
 
 
 # ---- builtin functions --------------------------------------------------------------------
 # id -> (name, param types, return type). The ids are part of the bytecode (BUILTIN n);
 # c/flowscript.c has the same table. Overloads have their own id; the compiler picks one.
-I, F, S, T = INT, FLOAT, STR, TIME
+I, F, S, T, B = INT, FLOAT, STR, TIME, BOOL
 BUILTINS = [
     ("float", (I,), F), ("float", (S,), F), ("float", (T,), F),
     ("int", (F,), I), ("int", (S,), I),
@@ -648,11 +658,13 @@ BUILTINS = [
     ("min", (I, I), I), ("max", (I, I), I), ("min", (F, F), F), ("max", (F, F), F),
     ("floor", (F,), F), ("ceil", (F,), F), ("round", (F,), F), ("sqrt", (F,), F),
     ("exp", (F,), F), ("log", (F,), F), ("pow", (F, F), F),
+    ("int", (B,), I), ("str", (B,), S),                 # 37, 38 (image format 6)
 ]
 BUILTIN_NAMES = sorted(set(b[0] for b in BUILTINS))
 IMPURE = {"now"}          # never folded at compile time
 # conversions that are the identity (no code): int(int), float(float), str(str), time(time)
 IDENTITY = {("int", I), ("float", F), ("str", S), ("time", T)}
+FORMAT6_BUILTINS = 37                # ids from here on need image format 6
 
 
 def call_builtin(idx, args, now=None):
@@ -717,6 +729,10 @@ def call_builtin(idx, args, now=None):
         return _m(name, a[0])
     if idx == 36:
         return _m("pow", a[0], a[1])
+    if idx == 37:
+        return int(a[0])
+    if idx == 38:
+        return b"true" if a[0] else b"false"
     raise ValueFault(5)
 
 
@@ -727,7 +743,10 @@ def binary(op, a, b):
     """
     ta, tb = type_of(a), type_of(b)
     if ta == INT and tb == INT:
-        return _intops.BINARY[op](a, b)
+        r = _intops.BINARY[op](a, b)
+        return bool(r) if op in _CMP else r
+    if ta == BOOL and tb == BOOL and op in ("==", "!="):
+        return fcompare(op, a, b)
     if ta == FLOAT and tb == FLOAT:
         if op == "+":
             return a + b
@@ -773,23 +792,27 @@ def binary_type(op, ta, tb):
         ta = tb = FLOAT
     cmp = op in ("==", "!=", "<", "<=", ">", ">=")
     if ta == tb == INT:
-        return INT, pl, pr
+        return (BOOL if cmp else INT), pl, pr
+    if ta == tb == BOOL and op in ("==", "!="):
+        return BOOL, pl, pr
     if ta == tb == FLOAT and op in ("+", "-", "*", "/", "%") + ("==", "!=", "<", "<=", ">", ">="):
-        return (INT if cmp else FLOAT), pl, pr
+        return (BOOL if cmp else FLOAT), pl, pr
     if ta == tb == STR and (op == "+" or cmp):
-        return (INT if cmp else STR), pl, pr
+        return (BOOL if cmp else STR), pl, pr
     if ta == TIME and tb == INT and op in ("+", "-"):
         return TIME, pl, pr
     if ta == INT and tb == TIME and op == "+":
         return TIME, pl, pr
     if ta == tb == TIME and (op == "-" or cmp):
-        return INT, pl, pr
+        return (BOOL if cmp else INT), pl, pr
     return None
 
 
 def pack_value(v, string_index):
     """Global initial value in the image: u8 type + 8 bytes payload."""
     t = type_of(v)
+    if t == BOOL:
+        return struct.pack("<Bq", BOOL, int(v))
     if t == INT:
         return struct.pack("<Bq", INT, v)
     if t == FLOAT:
@@ -801,6 +824,8 @@ def pack_value(v, string_index):
 
 def unpack_value(data, off, strings):
     t = data[off]
+    if t == BOOL:
+        return struct.unpack_from("<q", data, off + 1)[0] != 0
     if t == INT:
         return wrap(struct.unpack_from("<q", data, off + 1)[0])
     if t == FLOAT:

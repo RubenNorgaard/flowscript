@@ -30,7 +30,7 @@ from ..transport import Decoder, encode_frame, encode_time
 from ..observe import Monitor, Refused, is_observation
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
-TYPE_NAMES = {V.INT: "int", V.FLOAT: "float", V.STR: "str", V.TIME: "time"}
+TYPE_NAMES = {V.INT: "int", V.FLOAT: "float", V.STR: "str", V.TIME: "time", V.BOOL: "bool"}
 MAX_POINTS = 50000          # kept in memory; older ones are dropped while following live
 MAX_EVENTS = 20000
 
@@ -296,7 +296,7 @@ def _show_py(v):
         return V.show(V.Str(v))
     if hasattr(v, "isoformat"):
         return v.isoformat().replace("+00:00", "Z")
-    return V.show(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else repr(v)
+    return V.show(v) if isinstance(v, (int, float)) else repr(v)
 
 
 # ---- input thread --------------------------------------------------------------------------

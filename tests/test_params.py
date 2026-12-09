@@ -115,7 +115,7 @@ class Declarations(unittest.TestCase):
             ("param int p = 1\nextern f() -> int\nrequire f() < p: \"x\"\n", "only parameters, constants and built-in"),
             ("param int p = 1\nfunc f() -> int:\n  return 1\nrequire f() < p: \"x\"\n", "only parameters, constants and built-in"),
             ("param time t = time(2026, 1, 1)\nrequire t < now(): \"x\"\n", "cannot use now()"),
-            ("param float f = 1.0\nrequire f: \"x\"\n", "condition must be an int"),
+            ("param float f = 1.0\nrequire f: \"x\"\n", "a condition must be a bool"),
             ("param int p = 1\nrequire p > 0\n", "expected ':'"),
             ("param int p = 1\nrequire p > 0: 5\n", "expected the message"),
             ("event params\n", "built-in event"),
