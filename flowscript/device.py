@@ -96,11 +96,14 @@ class Device:
     def _line(self, deadline):
         while b"\n" not in self._buf:
             left = deadline - time.monotonic()
-            if left <= 0:
+            r, _, _ = select.select([self.rfd], [], [], max(left, 0))
+            if not r and left <= 0:
                 raise TimeoutError("no answer from the device")
-            r, _, _ = select.select([self.rfd], [], [], left)
             if r:
-                chunk = os.read(self.rfd, 4096)
+                try:
+                    chunk = os.read(self.rfd, 4096)
+                except OSError as e:            # a USB console vanishes on reset and deep sleep
+                    raise ConnectionError("the device's console went away (%s)" % e.strerror) from None
                 if not chunk:
                     raise ConnectionError("the device's console closed")
                 self._buf += chunk
@@ -146,18 +149,39 @@ class Device:
                 raise DeviceError(code, msg)
 
     def pump(self, timeout=0.0):
-        """Handle the console lines that arrived (waiting up to timeout for the first)."""
+        """Handle the console lines that arrive within timeout seconds (0: those already there)."""
         n = 0
         deadline = time.monotonic() + timeout
         while True:
             try:
-                ln = self._line(deadline if n == 0 else time.monotonic())
+                ln = self._line(deadline)
             except TimeoutError:
                 return n
             self._other(ln)
             n += 1
 
     # -- requests -------------------------------------------------------------------------------
+    def wait_ready(self, timeout=10.0):
+        """Wait until the device answers: after a reset or a wake from deep sleep its console
+        comes back before the runtime listens, and a request sent then is lost.  Asks hello
+        every half second (late extra answers are read and dropped); returns hello()."""
+        deadline = time.monotonic() + timeout
+        while True:
+            self.send("#FC hello")
+            try:
+                while True:
+                    ln = self._line(min(deadline, time.monotonic() + 0.5))
+                    if "#FR ok fsdev " in ln:
+                        break
+                    if "#FR " not in ln:
+                        self._other(ln)
+            except TimeoutError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("the device didn't answer within %gs" % timeout) from None
+                continue
+            self.pump(0.6)                  # answers to the earlier hellos
+            return self.hello()
+
     def hello(self):
         """{"protocol", "board", "loaded"}"""
         ok = self.request("hello")
@@ -279,6 +303,8 @@ def device_main(argv):
     dev.on_console = lambda line: print(line, file=sys.stderr)
     dev.on_notice = lambda n: print("%s %s" % (n.kind, " ".join(n.words)), file=sys.stderr)
     try:
+        if cmd != "console":
+            dev.wait_ready()
         if cmd == "deploy":
             import argparse
             ap = argparse.ArgumentParser(prog="flowscript device deploy")
@@ -316,7 +342,7 @@ def device_main(argv):
                 print(d)
             if len(ok) > 1:
                 print(" ".join(ok[1:]))
-    except (DeviceError, FlowError, TimeoutError, OSError) as e:
+    except (DeviceError, FlowError, TimeoutError, ConnectionError, OSError) as e:
         print("flowscript device: %s" % e, file=sys.stderr)
         return 1
     except KeyboardInterrupt:

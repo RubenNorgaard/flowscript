@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -75,6 +76,8 @@ static void console_init(void)
     setvbuf(stdin, NULL, _IONBF, 0);
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     usb_serial_jtag_driver_config_t c = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    c.rx_buffer_size = 2 * FSDEV_LINE_MAX;      /* the default 256 drops bytes of a deploy-data line */
+    c.tx_buffer_size = 1024;
     usb_serial_jtag_driver_install(&c);
     usb_serial_jtag_vfs_set_rx_line_endings(ESP_LINE_ENDINGS_LF);
     usb_serial_jtag_vfs_use_driver();
@@ -85,20 +88,39 @@ static void console_init(void)
 #endif
 }
 
+/* Whole lines from the console.  (Not fgets: the console's read returns what has arrived so
+ * far, and fgets takes a short read for the end of the input, cutting long lines in two.) */
 static void reader_task(void *arg)
 {
     static char line[FSDEV_LINE_MAX + 64];
+    char chunk[128];
+    size_t len = 0;
+    int overlong = 0, fd = fileno(stdin);
     (void)arg;
     for (;;) {
-        if (!fgets(line, sizeof line, stdin)) {
-            vTaskDelay(pdMS_TO_TICKS(20));
+        int n = read(fd, chunk, sizeof chunk), i;
+        if (n <= 0) {
+            vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
-        if (!strstr(line, "#FC "))
-            continue;
-        msg_t m = {.kind = MSG_LINE, .line = strdup(line)};
-        if (m.line && xQueueSend(queue, &m, pdMS_TO_TICKS(1000)) != pdTRUE)
-            free(m.line);
+        for (i = 0; i < n; i++) {
+            char c = chunk[i];
+            if (c != '\n') {
+                if (len < sizeof line - 1)
+                    line[len++] = c;
+                else
+                    overlong = 1;               /* dropped whole: the host gets no answer */
+                continue;
+            }
+            line[len] = 0;
+            if (!overlong && strstr(line, "#FC ")) {
+                msg_t m = {.kind = MSG_LINE, .line = strdup(line)};
+                if (m.line && xQueueSend(queue, &m, pdMS_TO_TICKS(1000)) != pdTRUE)
+                    free(m.line);
+            }
+            len = 0;
+            overlong = 0;
+        }
     }
 }
 

@@ -109,6 +109,8 @@ class Sim(unittest.TestCase):
         h1 = self.dev.deploy(BLINK, board="sim")
         h2 = self.dev.deploy(BLINK.replace("period = 500", "period = 400"), board="sim")
         self.assertEqual(self.dev.status()["slot"], "B")
+        self.dev.send("sim button 1")                     # presses = 1 (through a sleep and wake)
+        self.dev.params(period=250)
         # a program needing an extern the board lacks: refused by the device, B keeps running
         bad = "extern frob()\nevent go\nstate a:\n    on go:\n        frob()\n"
         with self.assertRaises(DeviceError) as cm:
@@ -116,6 +118,8 @@ class Sim(unittest.TestCase):
         self.assertEqual(cm.exception.code, "unbound")
         st = self.dev.status()
         self.assertEqual((st["image"], st["slot"], st["run"]), (h2, "B", "running"))
+        # ... and carries on as it was: its variables and parameters
+        self.assertEqual((st["globals"][2], st["params"]["period"]), (1, 250))
         # an image damaged on the way
         img = flowscript.compile(BLINK).to_bytes()
         self.dev.request("deploy-begin %d" % len(img))

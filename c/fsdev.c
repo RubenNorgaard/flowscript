@@ -364,6 +364,8 @@ static void req_deploy(fsdev *d, char **w, int n)
         int rc, was_running = d->running;
         const char *missing;
         char old_params[1024];
+        uint8_t *snap = NULL;
+        int snap_len = 0;
         if (d->stage_slot < 0 || d->stage_done != d->stage_size)
             ERR("arg the image is incomplete (%lu of %lu bytes)", (unsigned long)d->stage_done,
                 (unsigned long)d->stage_size);
@@ -374,6 +376,13 @@ static void req_deploy(fsdev *d, char **w, int n)
         old_params[0] = 0;
         if (d->loaded)
             params_text(d, old_params, sizeof old_params);
+        /* the running program's snapshot: if the new image is refused, it carries on as it was */
+        if (d->loaded && was_running && (snap_len = fs_snapshot(&d->vm, NULL, 0)) > 0 &&
+            (snap = malloc((size_t)snap_len)) != NULL &&
+            fs_snapshot(&d->vm, snap, (size_t)snap_len) != snap_len) {
+            free(snap);
+            snap = NULL;
+        }
         d->running = 0;
         rc = load_image(d, img, d->stage_size);
         missing = rc == FS_OK ? fs_unbound(&d->vm) : NULL;
@@ -387,10 +396,15 @@ static void req_deploy(fsdev *d, char **w, int n)
             else
                 snprintf(why, sizeof why, "hash the image arrived damaged");
             d->stage_slot = -1;
-            if (load_image(d, slot_bytes(d, d->slot, d->len), d->len) == FS_OK && was_running)
-                fsdev_start(d, NULL, 0);
+            if (load_image(d, slot_bytes(d, d->slot, d->len), d->len) == FS_OK) {
+                apply_params(d, old_params);
+                if (was_running)
+                    fsdev_start(d, snap, snap ? (size_t)snap_len : 0);
+            }
+            free(snap);
             ERR("%s", why);
         }
+        free(snap);
         d->slot = d->stage_slot;
         d->len = d->stage_size;
         d->stage_slot = -1;

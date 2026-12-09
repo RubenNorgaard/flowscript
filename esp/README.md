@@ -17,8 +17,12 @@ flowscript/boards/*.fsh     what scripts may use on the boards (host profiles, S
 | esp32c3-devkitm-1   | GPIO 8       | GPIO 9      | USB-Serial-JTAG or UART0 |
 | esp32s3-devkitc-1   | GPIO 48      | GPIO 0      | USB-Serial-JTAG or UART0 |
 
-Pins are Kconfig options (`idf.py menuconfig` → FlowScript). C6 and C3 builds are tested
-with ESP-IDF 5.4; the S3 port is the same code but hasn't been built or run yet.
+Pins are Kconfig options (`idf.py menuconfig` → FlowScript). Tested on an ESP32-C6-DevKitC-1
+(ESP-IDF 5.4: deploy, rollback, parameters, ADC/GPIO, observation, deep sleep and wake);
+the C3 build compiles; the S3 port is the same code but hasn't been built or run yet.
+
+After a reset or a wake from deep sleep the USB console comes back a moment before the
+runtime listens: `flowscript device` waits for it (`Device.wait_ready()` from Python).
 
 Every board offers the externs and events of `flowscript/boards/esp32_devkit.fsh`:
 
