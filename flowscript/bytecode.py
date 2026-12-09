@@ -129,6 +129,55 @@ class Program:
                 glob = h
         return glob
 
+    def interface(self):
+        """The program's names, as plain lists of str (handy for menus, tabs and checks):
+
+            {"params": [...], "externs": [...], "events": [...], "timers": [...], "consts": [...],
+             "vars": [...], "states": [...], "funcs": [...],
+             "state_vars": {"STATE": [...]}, "handlers": {"STATE": ["EVENT", ...]}}
+
+        events are the declared ones (not boot/enter/exit/params, nor timers); states start with
+        the initial state, the rest in source order; every state has a key in state_vars and handlers.
+        The names in handlers match ``to_svg(only="on:STATE.EVENT")``.
+
+        A program compiled from source answers from the source.  One loaded from bytecode has no
+        constants (they are compiled away) and, without debug info, no variable names; its
+        handlers include the 'on enter' the compiler adds to reset a state's variables.
+        """
+        builtin = len(BUILTIN_EVENTS)
+        timer_evs = set(self.timers)
+        out = {
+            "params": [n for n, _h, _lo, _hi in self.param_info],
+            "externs": [e[0] for e in self.externs],
+            "events": [e[0] for i, e in enumerate(self.events) if i >= builtin and i not in timer_evs],
+            "timers": [self.events[t][0] for t in self.timers],
+            "consts": [], "vars": [],
+            "states": list(self.states),
+            "funcs": [f[0] for f in self.funcs],
+        }
+        out["state_vars"] = {st: [] for st in self.states}
+        out["handlers"] = {st: [] for st in self.states}
+        if self.ast is not None:
+            for it in self.ast["items"]:
+                if it["type"] == "const":
+                    out["consts"].append(it["name"])
+                elif it["type"] == "var":
+                    out["vars"].append(it["name"])
+                elif it["type"] == "state":
+                    out["state_vars"][it["name"]] = [v["name"] for v in it.get("vars") or [] if v["type"] == "var"]
+                    out["handlers"][it["name"]] = [h["event"] for h in it["handlers"] if h["type"] == "on"]
+            return out
+        for name in self.global_names[len(self.param_info):]:
+            st, dot, var = name.rpartition(".")
+            if dot and st in out["state_vars"]:
+                out["state_vars"][st].append(var)
+            else:
+                out["vars"].append(name)
+        for st, ev, *_rest in self.handlers:
+            if st is not None:
+                out["handlers"][self.states[st]].append(self.events[ev][0])
+        return out
+
     # -- serialisation ---------------------------------------------------------
     def save(self, path, debug=False):
         """Write the .fsb image (debug=True adds source lines and global names)."""

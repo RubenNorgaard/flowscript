@@ -208,6 +208,12 @@ svg = flowscript.to_svg(program, only="state:trading")    # one piece of the flo
 svg = flowscript.to_svg(program, only="funcs", layout="column")  # stacked, for narrow pages
 ```
 
+`program.interface()` lists the program's names, for building such a page or checking a
+script against a host: `params`, `externs`, `events` (declared ones), `timers`, `consts`,
+`vars`, `states` (the initial one first), `funcs`, and per state `state_vars` and
+`handlers` (event names, matching `only="on:STATE.EVENT"`). A program loaded from bytecode
+has no constants and, without debug info, no variable names.
+
 `only=` draws one piece of the flowchart, so a page can show it in tabs or sections:
 `"decls"` (the system interface card), `"funcs"` (every function), `"func:NAME"`,
 `"state:NAME"` (one state with its variables and handlers) or `"on:STATE.EVENT"` (one

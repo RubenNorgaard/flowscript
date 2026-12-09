@@ -308,6 +308,49 @@ class Svg(unittest.TestCase):
         with self.assertRaises(ValueError):
             flowscript.to_svg(src, layout="diagonal")
 
+    def test_interface(self):
+        src = """flow shop
+param int size = 2 in 1..10
+param float gap = 0.5
+extern quote(int side, float price)
+event fill(int side)
+timer poll
+const RING = 4
+int head = 0
+initial state idle:
+    int seen = 0
+    on fill(side):
+        seen = seen + 1
+        goto_state busy
+state busy:
+    on poll:
+        quote(1, gap)
+    on exit:
+        head = 0
+func twice(int x) -> int:
+    return x * 2
+"""
+        p = flowscript.compile(src)
+        want = {"params": ["size", "gap"], "externs": ["quote"], "events": ["fill"], "timers": ["poll"],
+                "consts": ["RING"], "vars": ["head"], "states": ["idle", "busy"], "funcs": ["twice"],
+                "state_vars": {"idle": ["seen"], "busy": []},
+                "handlers": {"idle": ["fill"], "busy": ["poll", "exit"]}}
+        self.assertEqual(p.interface(), want)
+        # from bytecode: no constants; the compiler's 'on enter' resets idle's variables
+        b = flowscript.load(p.to_bytes(debug=True)).interface()
+        self.assertEqual(b["consts"], [])
+        self.assertEqual(b["vars"], ["head"])
+        self.assertEqual(b["state_vars"], want["state_vars"])
+        self.assertEqual(sorted(b["handlers"]["idle"]), ["enter", "fill"])
+        for k in ("params", "externs", "events", "timers", "states", "funcs"):
+            self.assertEqual(b[k], want[k])
+        bare = flowscript.load(p.to_bytes()).interface()
+        self.assertEqual((bare["vars"], bare["state_vars"]), ([], {"idle": [], "busy": []}))
+        # every handler name draws
+        for st, evs in want["handlers"].items():
+            for ev in evs:
+                flowscript.to_svg(p, only="on:%s.%s" % (st, ev))
+
     def test_ids_are_unique_per_chart(self):
         a = flowscript.to_svg(SRC)
         b = flowscript.to_svg(SRC, state="busy")
