@@ -3,6 +3,9 @@
     svg = flowscript.to_svg(source)                       # the flowchart (every statement a node)
     svg = flowscript.to_svg(source, view="states")        # the state diagram
     svg = flowscript.to_svg(source, state="trading")      # highlight the current state
+    svg = flowscript.to_svg(source, only="state:trading")  # one piece: decls, funcs, func:NAME,
+                                                          #   state:NAME or on:STATE.EVENT
+    svg = flowscript.to_svg(source, layout="column")      # stack handlers instead of a wide row
 
 The result is a self-contained ``<svg>`` element: inline it in HTML (e.g. a Django template with
 ``|safe``) or save it as a .svg file. It carries its own scoped styles, so it needs no stylesheet:
@@ -124,6 +127,25 @@ class _Layout:
 
     def __init__(self, l, r, h, draw, term=False):
         self.l, self.r, self.h, self.draw, self.term = l, r, h, draw, term
+
+
+class _Flow:
+    """Places the pieces of a section one after another: in a row (left to right) or a column."""
+
+    def __init__(self, x, y, column):
+        self.x0, self.y0, self.column = x, y, column
+        self.x, self.y = x, y
+        self.right, self.bottom = x, y     # the right edge includes the gap after the last piece
+        self.edge = x                      # ... and this one doesn't
+
+    def advance(self, w, h, gap):
+        self.right = max(self.right, self.x + w + gap)
+        self.edge = max(self.edge, self.x + w)
+        self.bottom = max(self.bottom, self.y + h)
+        if self.column:
+            self.y += h + gap
+        else:
+            self.x += w + gap
 
 
 # ------------------------------------------------------------------------------------- renderer
@@ -482,42 +504,47 @@ class _Chart:
                    % (n["id"], n.get("line", 0), _f(x + 10), _f(y + 35 + i * 17), _esc(k), _esc(t)))
         return w, h
 
-    def render_flow(self):
+    def render_flow(self, only=None, column=False):
+        """Draw the flowchart, or the part ``only`` selects (see ``_select``); ``column`` stacks the
+        pieces of a section (functions, a state's handlers) instead of laying them side by side."""
         M = 24
         y = M
-        width = 0
         items = self.ast["items"]
         states = [i for i in items if i["type"] == "state"]
-        name = self.ast.get("name")
-        title = "flow %s%s" % (name, " v%d" % self.ast["version"] if self.ast.get("version") else "") if name else "program"
-        self.P('<text class="sec-title" x="%s" y="%s">%s</text>' % (M, y + 4, _esc(title)))
-        y += 18
-        x, row_h = M, 0
-        decl = self.decl_lines()
+        kind, sel = only or ("all", None)
+        if kind == "all":
+            name = self.ast.get("name")
+            title = "flow %s%s" % (name, " v%d" % self.ast["version"] if self.ast.get("version") else "") if name else "program"
+            self.P('<text class="sec-title" x="%s" y="%s">%s</text>' % (M, y + 4, _esc(title)))
+            y += 18
+        with_decls = kind in ("all", "decls")
+        routines = ([i for i in items if i["type"] == "func"] if kind in ("all", "funcs") else
+                    [sel] if kind in ("func", "on") else [])
+        drawn_states = states if kind == "all" else [sel] if kind == "state" else []
+
+        head = _Flow(M, y, column)
+        decl = self.decl_lines() if with_decls else []
         if decl:
-            w, h = self.card(x, y, "SYSTEM INTERFACE", decl)
-            x += w + 40
-            row_h = h
-        for nt in (i for i in items if i["type"] == "comment"):
+            w, h = self.card(head.x, head.y, "SYSTEM INTERFACE", decl)
+            head.advance(w, h, 40)
+        for nt in (i for i in items if i["type"] == "comment") if with_decls else ():
             nl = self.note_layout(nt["text"])
-            self.note_block(nl, x, y, nt["id"])
-            x += nl["w"] + 30
-            row_h = max(row_h, nl["h"])
-        for f in (i for i in items if i["type"] == "func"):
+            self.note_block(nl, head.x, head.y, nt["id"])
+            head.advance(nl["w"], nl["h"], 30)
+        for f in routines:
             R = self.routine(f)
-            R.draw(x + R.l, y)
-            x += R.l + R.r + 40
-            row_h = max(row_h, R.h)
-        width = max(width, x)
-        y += row_h + 36
+            R.draw(head.x + R.l, head.y)
+            head.advance(R.l + R.r, R.h, 40)
+        width = head.right if kind == "all" else head.edge
+        if kind == "all" or not drawn_states:
+            y = head.bottom + (36 if kind == "all" else 0)
 
         start = next((s for s in states if s.get("initial")), states[0] if states else None)
-        for st in states:
+        for st in drawn_states:
             handlers = [self.routine(h) for h in st["handlers"] if h["type"] == "on"]
             svars = [v for v in st.get("vars") or [] if v["type"] == "var"]
             notes = [h for h in (st.get("vars") or []) + st["handlers"] if h["type"] == "comment"]
             top, pad = y, 18
-            sx, sh = M + pad, 0
             cur = self.cur_state == st["name"]
             title_y = top + 22
             box_at = len(self.out)
@@ -529,30 +556,27 @@ class _Chart:
             if is_start:
                 self.P('<circle class="initial" cx="%s" cy="%s" r="5"><title>initial state</title></circle>'
                        % (M + pad + 5, title_y - 5))
-            iy = top + 36
+            fl = _Flow(M + pad, top + 36, column)
             if svars:
                 rows = [(v.get("vtype") or "int",
                          v["name"] + (" = " + expr_to_str(v["value"]) if v.get("value") else ""), v)
                         for v in svars]
-                w, h = self.card(sx, iy, "state variables", rows)
-                sx += w + 30
-                sh = max(sh, h)
+                w, h = self.card(fl.x, fl.y, "state variables", rows)
+                fl.advance(w, h, 30)
             for nt in notes:
                 nl = self.note_layout(nt["text"])
-                self.note_block(nl, sx, iy, nt["id"])
-                sx += nl["w"] + 30
-                sh = max(sh, nl["h"])
+                self.note_block(nl, fl.x, fl.y, nt["id"])
+                fl.advance(nl["w"], nl["h"], 30)
             for R in handlers:
-                R.draw(sx + R.l, iy)
-                sx += R.l + R.r + 36
-                sh = max(sh, R.h)
-            bw = max(sx - M - 36 + pad + 18, 260)
-            bh = sh + 36 + 18
+                R.draw(fl.x + R.l, fl.y)
+                fl.advance(R.l + R.r, R.h, 36)
+            bw = max(fl.right - M - 36 + pad + 18, 260)
+            bh = fl.bottom - fl.y0 + 36 + 18
             self.out[box_at] = ('<g class="state%s" data-state="%s"><rect class="state-box" x="%s" y="%s" '
                                 'width="%s" height="%s" rx="12"/></g>'
                                 % (" cur" if cur else "", _esc(st["name"]), M, top, _f(bw), _f(bh)))
             width = max(width, M + bw)
-            y += bh + 26
+            y += bh + (26 if kind == "all" else 0)
         return math.ceil(width + M), math.ceil(y + M)
 
     def render_states(self):
@@ -690,7 +714,8 @@ def _style(theme, cls):
 
 
 # ------------------------------------------------------------------------------------- entry point
-def to_svg(program, view="flow", *, state=None, theme="auto", width=None, id_prefix=None, title=None):
+def to_svg(program, view="flow", *, state=None, theme="auto", width=None, id_prefix=None, title=None,
+           only=None, layout="row"):
     """An SVG flowchart (``view="flow"``) or state diagram (``view="states"``) as a string.
 
     program:   FlowScript source text, a parsed AST (dict) or a ``Program`` from ``flowscript.compile``
@@ -701,17 +726,27 @@ def to_svg(program, view="flow", *, state=None, theme="auto", width=None, id_pre
     width:     None: the natural size in pixels; "100%" (or any CSS width): scale to the container.
     id_prefix: prefix for element ids (default: derived from the chart, unique per program/view/state).
     title:     accessible title (default: the program's name).
+    only:      draw part of the flowchart (``view="flow"`` only), for pages that show it in pieces:
+               "decls" (the system interface card and top-level notes), "funcs" (every function),
+               "func:NAME", "state:NAME" (one state box with its variables and handlers) or
+               "on:STATE.EVENT" (one handler).  An unknown name raises ValueError.
+    layout:    "row" (default): a section's pieces side by side; "column": stacked, for narrow pages.
     """
     ast = _ast_of(program)
     if view not in ("flow", "states"):
         raise ValueError("view must be 'flow' or 'states'")
     if theme not in ("auto", "dark", "light"):
         raise ValueError("theme must be 'auto', 'dark' or 'light'")
+    if layout not in ("row", "column"):
+        raise ValueError("layout must be 'row' or 'column'")
+    sel = _select(ast, only)
+    if sel and view != "flow":
+        raise ValueError("only= selects part of the flowchart: use it with view='flow'")
     if id_prefix is None:
-        key = repr((_strip(ast), view, state)).encode("utf-8")
+        key = repr((_strip(ast), view, state) + ((only, layout) if only or layout != "row" else ())).encode("utf-8")
         id_prefix = "fs" + hashlib.sha1(key).hexdigest()[:8]
     chart = _Chart(ast, id_prefix, state)
-    W, H = chart.render_flow() if view == "flow" else chart.render_states()
+    W, H = chart.render_flow(sel, layout == "column") if view == "flow" else chart.render_states()
     cls = "fs-chart"
     label = title or ("flow " + ast["name"] if ast.get("name") else "FlowScript program")
     size = ('width="%s" height="%s"' % (W, H) if width is None else
@@ -723,6 +758,36 @@ def to_svg(program, view="flow", *, state=None, theme="auto", width=None, id_pre
     return ('<svg xmlns="http://www.w3.org/2000/svg" class="%s" %s viewBox="0 0 %d %d" role="img" '
             'aria-label="%s" data-view="%s"><title>%s</title><style>%s</style>%s%s</svg>'
             % (cls, size, W, H, _esc(label), view, _esc(label), _style(theme, cls), defs, "".join(chart.out)))
+
+
+def _select(ast, only):
+    """``only`` as (kind, node): kind is decls, funcs, func, state or on; None for the whole chart."""
+    if only is None:
+        return None
+    items = ast["items"]
+    states = {i["name"]: i for i in items if i["type"] == "state"}
+    kind, _, name = str(only).partition(":")
+
+    def unknown(what, known):
+        raise ValueError("no %s %r (the program has: %s)" % (what, name, ", ".join(known) or "none"))
+
+    if kind in ("decls", "funcs") and not name:
+        return kind, None
+    if kind == "func" and name:
+        funcs = {i["name"]: i for i in items if i["type"] == "func"}
+        return ("func", funcs[name]) if name in funcs else unknown("function", funcs)
+    if kind == "state" and name:
+        return ("state", states[name]) if name in states else unknown("state", states)
+    if kind == "on" and "." in name:
+        st, _, ev = name.partition(".")
+        if st not in states:
+            return unknown("state", states)
+        hs = {h["event"]: h for h in states[st]["handlers"] if h["type"] == "on"}
+        if ev not in hs:
+            name = ev
+            return unknown("handler in state %s for" % st, hs)
+        return "on", hs[ev]
+    raise ValueError("only must be 'decls', 'funcs', 'func:NAME', 'state:NAME' or 'on:STATE.EVENT', not %r" % (only,))
 
 
 def _strip(ast):

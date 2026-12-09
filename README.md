@@ -204,7 +204,15 @@ svg = flowscript.to_svg(program)                          # the flowchart
 svg = flowscript.to_svg(program, view="states")           # the state diagram
 svg = flowscript.to_svg(program, state=machine.state,     # highlight the live state
                         width="100%")                     # scale to the container
+svg = flowscript.to_svg(program, only="state:trading")    # one piece of the flowchart
+svg = flowscript.to_svg(program, only="funcs", layout="column")  # stacked, for narrow pages
 ```
+
+`only=` draws one piece of the flowchart, so a page can show it in tabs or sections:
+`"decls"` (the system interface card), `"funcs"` (every function), `"func:NAME"`,
+`"state:NAME"` (one state with its variables and handlers) or `"on:STATE.EVENT"` (one
+handler). `layout="column"` stacks a section's functions or handlers instead of laying them
+side by side.
 
 The result is a self-contained `<svg>` string: inline it in a page (in a Django template:
 `{{ svg|safe }}`) or save it as a file. It has no scripts and no external references.

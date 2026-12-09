@@ -271,6 +271,43 @@ class Svg(unittest.TestCase):
         with self.assertRaises(ValueError):
             flowscript.to_svg(p, view="nope")
 
+    def test_svg_parts(self):
+        import xml.dom.minidom
+        src = open(os.path.join(ROOT, "examples", "gps_tracker.fs")).read()
+        whole = flowscript.to_svg(src)
+        size = lambda svg: [int(v) for v in svg.split('viewBox="0 0 ')[1].split('"')[0].split()]
+        for only in ("decls", "funcs", "func:send_report", "state:parked", "on:driving.report"):
+            for layout in ("row", "column"):
+                with self.subTest(only=only, layout=layout):
+                    svg = flowscript.to_svg(src, only=only, layout=layout, state="parked")
+                    xml.dom.minidom.parseString(svg)
+                    self.assertNotEqual(svg, whole)
+                    w, h = size(svg)
+                    self.assertLessEqual(w, size(whole)[0])
+        part = lambda only, **kw: flowscript.to_svg(src, only=only, **kw)
+        self.assertIn("SYSTEM INTERFACE", part("decls"))
+        self.assertNotIn("SYSTEM INTERFACE", part("funcs"))
+        self.assertNotIn("data-state=", part("funcs"))
+        self.assertIn("func send_report", part("func:send_report"))
+        self.assertNotIn("func battery_ok", part("func:send_report"))
+        one = part("state:parked", state="parked")
+        self.assertIn('class="state cur" data-state="parked"', one)
+        self.assertNotIn('data-state="driving"', one)
+        self.assertIn("on report", part("on:driving.report"))
+        self.assertNotIn("data-state=", part("on:driving.report"))
+        # a column is narrower and taller than a row
+        row, col = size(part("state:parked")), size(part("state:parked", layout="column"))
+        self.assertLess(col[0], row[0])
+        self.assertGreater(col[1], row[1])
+        self.assertNotEqual(part("state:parked"), part("state:driving"))     # distinct id prefixes too
+        for bad in ("nope", "func:nope", "state:nope", "on:parked.nope", "on:nope.report", "func:", "decls:x"):
+            with self.assertRaises(ValueError):
+                part(bad)
+        with self.assertRaises(ValueError):
+            flowscript.to_svg(src, "states", only="decls")
+        with self.assertRaises(ValueError):
+            flowscript.to_svg(src, layout="diagonal")
+
     def test_ids_are_unique_per_chart(self):
         a = flowscript.to_svg(SRC)
         b = flowscript.to_svg(SRC, state="busy")
