@@ -170,6 +170,13 @@ compiled from FILE.fs, the page says so (the image hashes differ); `--image DEVI
 replays that image and keeps FILE.fs for the diagram. Reading a binary recording works
 too, and `flowscript replay FILE.fs REC|-` reads both formats.
 
+Given the port itself instead of a pipe (`flowscript view app.fs /dev/cu.usbmodem1`), the
+viewer also talks to a device that runs the device runtime (FSD.md section 7, esp/): a
+parameter's value in the variables list can be clicked and changed while the program runs
+(the viewer sends `params NAME VALUE`, and the device's answer, `#FR ok` or why it refused,
+shows in the events), a viewer that starts while the program runs asks it for a keyframe,
+and a board that resets or is unplugged is picked up again when it comes back.
+
 **Monitor mode.** A recording replays the run, so the viewer needs the device's exact
 image: the same bytecode, from the same compiler. For watching a device that is more than
 needed. With `fs_set_observe_sink()` instead of (or besides) `fs_set_record_sink()` the VM

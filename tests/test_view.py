@@ -219,3 +219,112 @@ class ViewCommand(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+PARAM_SRC = """flow tuned
+
+param int limit = 5 in 1..100
+param str who = "me"
+event go(int n)
+int count = 0
+
+initial state idle:
+  on go(n):
+    count = count + n
+"""
+
+
+class _OnAPort:
+    """A viewer reading a device on a serial port (a pseudo-terminal: the master end plays
+    the device).  LATE: the viewer starts while the program runs (no START)."""
+    LATE = False
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.fs = os.path.join(self.dir.name, "tuned.fs")
+        with open(self.fs, "w") as f:
+            f.write(PARAM_SRC)
+        self.master, self.slave = os.openpty()          # the master end plays the device
+        self.port = free_port()
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "flowscript", "view", self.fs, os.ttyname(self.slave), "--no-browser",
+             "--no-echo", "--port", str(self.port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=dict(os.environ, PYTHONPATH=ROOT))
+        frames = []
+        m = flowscript.Machine(flowscript.compile(PARAM_SRC), observe=frames.append)
+        m.start()
+        if self.LATE:
+            frames.clear()                  # a run already going: no START in what the viewer gets
+        m.send("go", 2)
+        self.url = "http://127.0.0.1:%d" % self.port
+        written = False
+        for _ in range(200):
+            try:
+                d = json.load(urllib.request.urlopen(self.url + "/data", timeout=2))
+                if d["meta"]["writable"] and (d["meta"]["joined"] or self.LATE and written):
+                    self.meta = d["meta"]
+                    return
+                if not written:     # the viewer has the port open (raw mode drops what came before)
+                    os.write(self.master, b"".join(encode_frame(f) for f in frames))
+                    written = True
+            except OSError:
+                pass
+            time.sleep(0.05)
+        self.fail("the viewer did not join")
+
+    def tearDown(self):
+        self.proc.terminate()
+        self.proc.communicate(timeout=10)
+        os.close(self.master)
+        os.close(self.slave)
+        self.dir.cleanup()
+
+    def post(self, body, headers=None):
+        h = {"Content-Type": "application/json"}
+        h.update(headers or {})
+        req = urllib.request.Request(self.url + "/params", data=json.dumps(body).encode(), headers=h, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.load(r)
+        except urllib.error.HTTPError as e:
+            return e.code, json.load(e)
+
+    def sent(self):
+        import select
+        out = b""
+        while select.select([self.master], [], [], 0.5)[0]:
+            out += os.read(self.master, 4096)
+            if out.endswith(b"\n"):
+                break
+        return out
+
+
+
+@unittest.skipUnless(hasattr(os, "openpty"), "needs a pseudo-terminal")
+class ViewParams(_OnAPort, unittest.TestCase):
+    """The viewer sends the device parameter changes (#FC params ...)."""
+
+    def test_parameters_are_flagged_and_sent(self):
+        gl = self.meta["globals"]
+        self.assertEqual([(g["name"], g.get("param", False), g.get("range")) for g in gl],
+                         [("limit", True, "1..100"), ("who", True, None), ("count", False, None)])
+        self.assertEqual(self.post({"limit": "7"}), (200, {"sent": "params limit 7"}))
+        self.assertEqual(self.sent(), b"#FC params limit 7\n")
+        self.assertEqual(self.post({"who": "a b"})[0], 200)        # a str without quotes is quoted
+        self.assertEqual(self.sent(), b'#FC params who "a b"\n')
+
+    def test_bad_requests_send_nothing(self):
+        self.assertEqual(self.post({"limit": "seven"})[0], 400)
+        self.assertEqual(self.post({"count": "1"})[0], 400)        # not a parameter
+        self.assertEqual(self.post({"limit": "7"}, {"Content-Type": "text/plain"})[0], 403)
+        self.assertEqual(self.post({"limit": "7"}, {"Origin": "http://elsewhere.example"})[0], 403)
+        self.assertEqual(self.sent(), b"")
+
+
+@unittest.skipUnless(hasattr(os, "openpty"), "needs a pseudo-terminal")
+class ViewJoinsLate(_OnAPort, unittest.TestCase):
+    """The viewer starts while the device runs: it asks for a keyframe to join."""
+    LATE = True
+
+    def test_asks_for_a_keyframe(self):
+        self.assertIn(b"#FC observe on\n", self.sent())

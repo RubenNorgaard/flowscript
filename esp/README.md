@@ -69,6 +69,7 @@ flowscript device --port /dev/cu.usbmodem101 deploy app.fs --board esp32c6-devki
 flowscript device --port /dev/cu.usbmodem101 params period 250
 flowscript device --port /dev/cu.usbmodem101 status
 flowscript device --port /dev/cu.usbmodem101 observe on       # then: flowscript view, or `console`
+flowscript view app.fs /dev/cu.usbmodem101                     # live in the browser; click a parameter to change it
 ```
 
 `deploy` checks the script against the board's profile, compiles it, and sends it in

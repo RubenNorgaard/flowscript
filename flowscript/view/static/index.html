@@ -69,6 +69,12 @@ td.s svg { display: block; width: 130px; height: 24px; }
 .ev .event .k { color: var(--ok); } .ev .call .k { color: var(--warn); }
 .ev .handler .k { color: var(--fg); }
 .ev .text { color: var(--muted); }
+td.k .tag { margin-left: 6px; font-size: 10px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+td.v.edit { cursor: text; text-decoration: underline dotted var(--accent); text-underline-offset: 3px; }
+td.v.edit:hover { background: var(--bg); }
+td.v input { width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: var(--panel);
+             border: 1px solid var(--accent); border-radius: 4px; padding: 1px 4px; }
+td.v .err { display: block; color: var(--err); font-size: 11px; }
 </style>
 </head>
 <body>
@@ -110,7 +116,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 const KINDS = ["handler", "log", "fault", "error", "event", "call", "text"];
 let meta = null, points = [], pbase = 0, events = [], ebase = 0, version = 0;
-let sel = -1, follow = true, shownState, shownFlow, showFlow = false, lastVals = [];
+let sel = -1, follow = true, shownState, shownFlow, showFlow = false, lastVals = [], editing = -1;
 const filter = {}; KINDS.forEach(k => filter[k] = true);
 try { Object.assign(filter, JSON.parse(localStorage.getItem("fsview.filter") || "{}")); } catch (e) {}
 
@@ -190,7 +196,15 @@ function render() {
       row = tb.insertRow();
       ["k", "t", "v", "s"].forEach(c => row.insertCell().className = c);
       row.cells[0].textContent = g.name; row.cells[1].textContent = g.type;
+      if (g.param) {
+        row.cells[0].insertAdjacentHTML("beforeend", `<span class="tag" title="a parameter${g.range ? ": " + esc(g.range) : ""}">param</span>`);
+        row.cells[2].addEventListener("click", () => editParam(i));
+      }
     }
+    const canEdit = g.param && meta.writable;
+    row.cells[2].classList.toggle("edit", canEdit && editing !== i);
+    row.cells[2].title = canEdit ? `click to change it on the device${g.range ? " (" + g.range + ")" : ""}` : "";
+    if (editing === i) return;                      // keep the input box while it is open
     const v = p[3][i];
     if (lastVals[i] !== v) {
       row.cells[2].textContent = v;
@@ -200,6 +214,32 @@ function render() {
     row.cells[3].innerHTML = spark(i, g.type);
   });
   renderEvents();
+}
+
+function editParam(i) {
+  const g = meta.globals[i];
+  if (!g || !g.param || !meta.writable || editing === i) return;
+  editing = i;
+  const cell = $("vars").tBodies[0].rows[i].cells[2];
+  const shown = cell.textContent;
+  cell.classList.remove("edit");
+  cell.innerHTML = `<input aria-label="new value of ${esc(g.name)}">`;
+  const box = cell.firstChild;
+  box.value = shown;
+  box.focus(); box.select();
+  const close = () => { editing = -1; lastVals[i] = undefined; render(); };
+  box.addEventListener("keydown", async ev => {
+    if (ev.key === "Escape") { close(); return; }
+    if (ev.key !== "Enter") return;
+    ev.preventDefault();
+    const r = await fetch("/params", {method: "POST", headers: {"Content-Type": "application/json"},
+                                      body: JSON.stringify({[g.name]: box.value})});
+    if (r.ok) { close(); return; }                 // the device's answer comes in the events
+    const msg = (await r.json().catch(() => ({}))).error || r.statusText;
+    cell.querySelector(".err")?.remove();
+    cell.insertAdjacentHTML("beforeend", `<span class="err">${esc(msg)}</span>`);
+  });
+  box.addEventListener("blur", () => setTimeout(() => { if (editing === i && document.activeElement !== box) close(); }, 150));
 }
 
 function renderEvents() {

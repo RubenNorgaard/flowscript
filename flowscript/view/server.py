@@ -75,6 +75,9 @@ class Session:
         self.input_label = input_label
         self.live = live
         self.device_input = False       # a device the viewer opens again when it closes
+        self.out_fd = None              # where requests to the device go (None: read only)
+        self.params = [(n, V.type_of(self.program.globals[i]), lo, hi)
+                       for i, (n, _h, lo, hi) in enumerate(self.program.param_info)]
         self.eof = False
         names = list(self.program.global_names or [])
         self.global_names = [names[i] if i < len(names) and names[i] else "global[%d]" % i
@@ -250,6 +253,55 @@ class Session:
             self.version += 1
             self.cond.notify_all()
 
+    def _mark_params(self, gl):
+        """Parameters are the first globals (SPEC 4.5): flag them, with their ranges."""
+        for g, (name, _t, lo, hi) in zip(gl, self.params):
+            if g["name"] == name:
+                g["param"] = True
+                if lo is not None:
+                    g["range"] = "%s..%s" % (V.show(lo), V.show(hi))
+
+    def wants_keyframe(self):
+        """Observation frames come in but the viewer has not joined: ask the device for a
+        keyframe (once every few seconds)."""
+        now = time.monotonic()
+        with self.cond:
+            if (self.out_fd is None or self.mode != "monitor" or self.monitor.joined
+                    or now - getattr(self, "_asked", -10.0) < 3.0):
+                return False
+            self._asked = now
+            self._event("text", "[view] asked the device for a keyframe")
+            self.version += 1
+            self.cond.notify_all()
+        return True
+
+    def set_params(self, values):
+        """{name: text} -> the request line sent to the device.  ValueError if a name is not
+        a parameter or a text is not a value of its type; the device checks ranges and rules
+        and answers on the console (#FR ok / #FR err ...)."""
+        if self.out_fd is None or self.eof:
+            raise ValueError("the device can't be written to (not connected)")
+        types = {n: t for n, t, _lo, _hi in self.params}
+        words = []
+        for name, text in values.items():
+            if name not in types:
+                raise ValueError("'%s' is not a parameter" % name)
+            t = types[name]
+            text = str(text).strip()
+            if t == V.STR and not text.startswith('"'):
+                text = V.show(V.Str(text.encode("utf-8")))
+            try:
+                v = V.parse_literal(t, text)
+            except (ValueError, V.ValueFault) as e:
+                raise ValueError("%s: %r is not a %s value (%s)" % (name, text, V.TYPE_NAMES[t], e))
+            words.append("%s %s" % (name, V.show(v)))
+        if not words:
+            raise ValueError("no parameters given")
+        line = "params " + " ".join(words)
+        os.write(self.out_fd, ("#FC %s\n" % line).encode("utf-8"))
+        self.feed([("text", "[view] sent: %s" % line)])
+        return line
+
     def resume(self):
         """The input is back (a device that was reopened)."""
         with self.cond:
@@ -266,11 +318,13 @@ class Session:
             m = self.monitor
             if self.mode == "monitor" and m.joined:
                 gl = [{"name": n, "type": TYPE_NAMES.get(t, "?")} for n, t in zip(m.names, m.types)]
+                self._mark_params(gl)
                 joined = True
                 device = "%s v%s · image %08x" % (m.name or "?", m.version, m.image_hash)
                 notes = self.notes + ([m.mismatch] if m.mismatch else [])
             else:
                 gl = [{"name": n, "type": t} for n, t in zip(self.global_names, self.global_types)]
+                self._mark_params(gl)
                 joined = self.mode == "replay" and self.replay.joined
                 device = None
                 notes = self.notes
@@ -278,7 +332,8 @@ class Session:
                 "version": self.version,
                 "meta": {
                     "name": self.name, "file": self.file, "input": self.input_label,
-                    "live": self.live, "eof": self.eof, "device_input": self.device_input, "joined": joined, "mode": self.mode,
+                    "live": self.live, "eof": self.eof, "device_input": self.device_input,
+                    "writable": self.out_fd is not None and not self.eof, "joined": joined, "mode": self.mode,
                     "device": device, "frames": self.frames, "bad": self.bad,
                     "has_source": self.source is not None, "globals": gl,
                     "states": list(self.program.states), "hashes": self.hashes, "notes": notes,
@@ -336,16 +391,35 @@ class Echo:
                 self.out = None
 
 
+def _open_device(path):
+    """A serial device, read-write and raw (as flowscript device opens it)."""
+    import termios
+    import tty
+    fd = os.open(path, os.O_RDWR | getattr(os, "O_NOCTTY", 0))
+    try:
+        tty.setraw(fd, termios.TCSANOW)         # now: what the device already sent is kept
+        attrs = termios.tcgetattr(fd)
+        attrs[2] |= termios.CLOCAL | termios.CREAD
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    except termios.error:
+        pass
+    return fd
+
+
 def _reopen(path, session):
     """Wait for a serial device that went away (a board reset, a cable pulled) and open it
     again.  Returns the new descriptor."""
     import time
     while True:
+        # not sooner: opening the port sets its DTR/RTS lines, and an ESP32's USB serial port
+        # takes that in the first moments of a boot as "enter the bootloader" (it then waits
+        # for a download instead of running the program)
         time.sleep(1.0)
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOCTTY", 0))
+            fd = _open_device(path)
         except OSError:
             continue
+        session.out_fd = fd
         session.resume()
         session.feed([("text", "[view] %s is back: reading again" % path)])
         return fd
@@ -381,11 +455,17 @@ def read_input(session, fd, echo, reopen=None):
         echo.flush()
         if items:
             session.feed(items)
+            if session.wants_keyframe():
+                try:        # joined late (or a frame was lost): the device starts a picture over
+                    os.write(session.out_fd, b"#FC observe on\n")
+                except OSError:
+                    pass
         if not chunk:
             session.end()
             if not reopen:
                 return
             session.feed([("text", "[view] %s closed: waiting for it to come back" % reopen)])
+            session.out_fd = None
             try:
                 os.close(fd)
             except OSError:
@@ -414,6 +494,27 @@ def make_handler(session):
                 self.wfile.write(data)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+
+        def do_POST(self):
+            path = self.path.partition("?")[0]
+            # only the viewer's own page: a JSON body (other sites can't send one without asking)
+            # and, when the browser says where the page came from, this server
+            host = self.headers.get("Host", "")
+            origin = self.headers.get("Origin")
+            if (path != "/params" or self.headers.get("Content-Type", "").split(";")[0] != "application/json"
+                    or (origin and origin.split("://", 1)[-1] != host)):
+                self._send(json.dumps({"error": "not allowed"}), "application/json", 403)
+                return
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("send {name: value}")
+                line = session.set_params(body)
+            except (ValueError, OSError) as e:
+                self._send(json.dumps({"error": str(e)}), "application/json", 400)
+                return
+            self._send(json.dumps({"sent": line}), "application/json")
 
         def do_GET(self):
             path, _, qs = self.path.partition("?")
@@ -460,6 +561,13 @@ def serve(program_path, input_path="-", image=None, port=8643, open_browser=True
         fd, label = sys.stdin.fileno(), "stdin"
     else:
         fd, label = os.open(input_path, os.O_RDONLY), input_path
+        if stat.S_ISCHR(os.fstat(fd).st_mode):          # a device: also send it requests
+            try:
+                wfd = _open_device(input_path)
+                os.close(fd)
+                fd = wfd
+            except OSError:
+                pass
     live = not stat.S_ISREG(os.fstat(fd).st_mode)
     if input_path == "-" and not live:
         label = "stdin (a file)"
@@ -471,6 +579,10 @@ def serve(program_path, input_path="-", image=None, port=8643, open_browser=True
     out = Echo(sys.stdout.buffer if echo else None, stamp=live)
     device = input_path if input_path != "-" and stat.S_ISCHR(os.fstat(fd).st_mode) else None
     session.device_input = bool(device)
+    if device:
+        import fcntl
+        if fcntl.fcntl(fd, fcntl.F_GETFL) & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR) == os.O_RDWR:
+            session.out_fd = fd                 # opened read-write: requests can go to it
     threading.Thread(target=read_input, args=(session, fd, out, device), daemon=True).start()
     try:
         httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(session))
