@@ -16,6 +16,7 @@
 #include "freertos/semphr.h"
 
 #include "esp_event.h"
+#include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -196,6 +197,7 @@ static int bring_up(void)
         esp_netif_create_default_wifi_sta();
         if ((err = esp_wifi_init(&cfg)) != ESP_OK)
             return err;
+        esp_log_level_set("wifi", ESP_LOG_ERROR);       /* (its warnings fill the console) */
         esp_wifi_set_storage(WIFI_STORAGE_RAM);     /* the list is fswifi's, in its own NVS key */
         esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi, NULL);
         esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_ip, NULL);
@@ -280,3 +282,12 @@ void fswifi_esp_init(int (*kv_set)(const char *, const void *, size_t, void *),
 }
 
 void fswifi_esp_bind(fs_vm *vm) { fswifi_bind(&wifi, vm); }
+
+int fswifi_esp_online(void)
+{
+    int on;
+    lock(1, NULL);
+    on = wifi.ip[0] != 0;
+    lock(0, NULL);
+    return on;
+}

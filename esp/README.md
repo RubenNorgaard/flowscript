@@ -159,3 +159,26 @@ list them, and remove one.
 
 Passwords are stored in NVS as plain text. Enable NVS encryption (flash encryption) on a
 product. They also pass through the script, so a viewer following the program sees them.
+
+## Deploy over Wi-Fi
+
+Once the board is on Wi-Fi, it takes the same requests as on USB on TCP port 4747. Give it
+a name and a token once, over USB:
+
+```
+flowscript device --port /dev/cu.usbmodem101 name kitchen      # default: flowscript-XXXXXX (from its MAC)
+flowscript device --port /dev/cu.usbmodem101 token set         # a random token, kept in ~/.flowscript/tokens.json
+```
+
+From then on, the board answers as `kitchen.local` (mDNS):
+
+```
+flowscript device --net kitchen.local deploy app.fs --board xiao-esp32c6
+flowscript device --net kitchen.local params period 250
+flowscript view app.fs tcp://kitchen.local                     # live, and reconnects when the board resets
+```
+
+The token is checked before anything else, and a board with no token takes no network
+clients at all. The token and the name can only be changed over USB (`token clear` turns
+the network off again). Another computer needs `--token T` or `$FLOWSCRIPT_TOKEN`. The
+connection itself is not encrypted, so use it on a network you trust.

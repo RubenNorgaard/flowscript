@@ -81,7 +81,7 @@ class _SimBoard(unittest.TestCase):
 
 class Sim(_SimBoard):
     def test_empty_device(self):
-        self.assertEqual(self.dev.hello(), {"protocol": 1, "board": "sim", "loaded": False})
+        self.assertEqual(self.dev.hello(), {"protocol": 1, "board": "sim", "loaded": False, "name": "flowscript-sim"})
         self.assertEqual(self.dev.status()["run"], "none")
         with self.assertRaises(DeviceError) as cm:
             self.dev.start()
@@ -352,6 +352,94 @@ class SimWifi(_SimBoard):
         self.assertEqual(self.text(5), "net9")
         with open(os.path.join(self.dir, "kv_wifi"), "rb") as f:
             self.assertIn(b"new password", f.read())
+
+
+class SimNet(_SimBoard):
+    """Requests over the network (fsdev_remote_line; the sim's --listen): the token first."""
+
+    def boot(self, image=None):
+        import socket
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        dev = Device.sim(self.dir, image=image, listen=self.port, on_console=self.console.append)
+        dev.wait_ready()
+        return dev
+
+    def setUp(self):
+        import flowscript.device as D
+        super().setUp()
+        self.saved_tokens = D.TOKENS
+        D.TOKENS = os.path.join(self.dir, "tokens.json")
+        self.addCleanup(setattr, D, "TOKENS", self.saved_tokens)
+        self.addCleanup(os.environ.pop, "FLOWSCRIPT_TOKEN", None)
+        os.environ.pop("FLOWSCRIPT_TOKEN", None)
+
+    def net(self, token=None):
+        return Device.connect("127.0.0.1:%d" % self.port, token=token)
+
+    def test_no_token_no_network(self):
+        self.assertEqual(self.dev.request("token"), ["ok", "none"])
+        with self.assertRaises(DeviceError) as cm:
+            self.net("x" * 20)
+        self.assertEqual(cm.exception.code, "auth")
+
+    def test_token_then_deploy_over_the_network(self):
+        self.assertEqual(self.dev.request("name"), ["ok", "flowscript-sim"])
+        self.assertEqual(self.dev.request("name kitchen"), ["ok", "kitchen"])
+        name, token = self.dev.set_token()
+        self.assertEqual(name, "kitchen")
+        self.assertEqual(self.dev.request("token"), ["ok", "set"])
+        with open(os.path.join(self.dir, "tokens.json")) as f:
+            self.assertIn(token, f.read())
+        self.assertEqual(oct(os.stat(os.path.join(self.dir, "tokens.json")).st_mode & 0o777), "0o600")
+        # a wrong token: refused, and the connection ends
+        with self.assertRaises(DeviceError) as cm:
+            self.net("A" * len(token))
+        self.assertEqual(cm.exception.code, "auth")
+        # the kept one (looked up by the address here, as "kitchen.local" would be)
+        import flowscript.device as D
+        D.save_token("127.0.0.1", token)
+        with self.net() as net:
+            self.assertEqual(net.hello()["name"], "kitchen")
+            h = net.deploy(BLINK, board="sim")
+            self.assertEqual(net.status()["image"], h)
+            net.params(period=100)
+            self.assertEqual(self.dev.status()["params"]["period"], 100)    # the console sees it too
+            # the name and the token change only on the console
+            for req in ("token clear", "token set " + "B" * 20, "name hall"):
+                with self.assertRaises(DeviceError) as cm:
+                    net.request(req)
+                self.assertEqual(cm.exception.code, "denied")
+            # a second client must wait
+            with self.assertRaises(DeviceError) as cm:
+                self.net(token)
+            self.assertEqual(cm.exception.code, "busy")
+            # the program's own output (logs) reaches both; an answer only who asked
+            self.dev.send("sim button 1")
+            self.dev.request("hello")
+            net.request("hello")
+            self.assertIn('"pressed 1 times"', [n.words[1] for n in net.notices if n.kind == "log"])
+        # the token survives a reboot; cleared, the network takes nobody
+        self.reboot()
+        with self.net(token) as net:
+            self.assertEqual(net.request("token"), ["ok", "set"])
+        self.dev.request("token clear")
+        with self.assertRaises(DeviceError):
+            self.net(token)
+
+    def test_cli_over_the_network(self):
+        name, token = self.dev.set_token("T" * 24)
+        env = dict(os.environ, FLOWSCRIPT_TOKEN=token)
+        r = subprocess.run([sys.executable, "-m", "flowscript", "device", "--net", "127.0.0.1:%d" % self.port,
+                            "hello"], capture_output=True, text=True, env=env, cwd=os.path.join(C, ".."))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("'name': 'flowscript-sim'", r.stdout)
+        r = subprocess.run([sys.executable, "-m", "flowscript", "device", "--net", "127.0.0.1:%d" % self.port,
+                            "--token", "wrong-token-wrong-token", "hello"], capture_output=True, text=True,
+                           cwd=os.path.join(C, ".."))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("auth", r.stderr)
 
 
 if __name__ == "__main__":

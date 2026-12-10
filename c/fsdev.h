@@ -11,6 +11,10 @@
  * to the slot not running, and replaces the old one only if it loads and the board has
  * every extern it needs), a small key-value store and the board's externs.  The ESP-IDF
  * port is esp/components/flowscript; c/fsdev_sim.c is a desktop simulator.
+ *
+ * A port may also take requests from the network (fsdev_remote_line): a client gives the
+ * device's token first ("#FC auth TOKEN"), and the token and the device's name can only be
+ * changed from the console.
  */
 #ifndef FSDEV_H
 #define FSDEV_H
@@ -48,6 +52,10 @@ typedef struct {
     /* optional: a program boots (not when it resumes from a snapshot): let go of what the
      * last run set up on the board (BLE services, advertising ...) */
     void (*booting)(void *user);
+    /* optional: the name the device goes by when none is set ("flowscript-a1b2c3") */
+    const char *default_name;
+    /* optional: the name or the token changed (the port restarts its network service) */
+    void (*net_changed)(void *user);
 } fsdev_port;
 
 typedef struct {
@@ -64,7 +72,12 @@ typedef struct {
     int obs_len, obs_in, obs_over;
     struct { int code, pc, state; } faults[4];
     int n_faults;
+    int remote;                         /* the request being handled came from the network */
 } fsdev;
+
+#define FSDEV_NAME_MAX 32
+#define FSDEV_TOKEN_MIN 16
+#define FSDEV_TOKEN_MAX 64
 
 /* Load the image of the active slot (or the built-in fallback), bind, apply the saved
  * parameters.  0, or -1 if there is no image that loads (the device still answers). */
@@ -73,6 +86,14 @@ int  fsdev_init(fsdev *d, const fsdev_port *port, const uint8_t *fallback, size_
 const char *fsdev_start(fsdev *d, const uint8_t *snapshot, size_t n);
 /* A console line from the host: handled if it is "#FC ...", else ignored.  1 if handled. */
 int  fsdev_line(fsdev *d, char *line);
+/* A line from a network client.  Until the client has given the token (*authed 0) only
+ * "#FC auth TOKEN" is taken.  1 handled, 0 not a request, -1: a wrong token or none set on
+ * the device (close the connection). */
+int  fsdev_remote_line(fsdev *d, char *line, int *authed);
+/* The device's name (its own, or the port's default): for mDNS, "NAME.local". */
+void fsdev_name(fsdev *d, char *out, size_t cap);
+/* 1 if a token is set (only then should a port listen on the network). */
+int  fsdev_has_token(fsdev *d);
 /* Run to idle (after fs_post / fs_tick / fs_timer_expired). */
 void fsdev_run(fsdev *d);
 /* Post an event by name, then run to idle: 0, or -1 (not running, unknown, queue full). */

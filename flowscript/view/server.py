@@ -406,6 +406,31 @@ def _open_device(path):
     return fd
 
 
+_sockets = {}           # fd -> the socket (kept open while its fd is read)
+
+
+def _connect_net(address):
+    """A device over the network (tcp://HOST[:PORT]): connected and authenticated (the token
+    as flowscript device finds it).  Returns the socket's descriptor."""
+    from ..device import find_token, open_socket, split_net
+    host, port = split_net(address)
+    token = find_token(host)
+    if not token:
+        raise OSError("no token for %s (flowscript device --port SERIAL token set)" % host)
+    sock = open_socket(host, port)
+    sock.sendall(("#FC auth %s\n" % token).encode())
+    _sockets[sock.fileno()] = sock
+    return sock.fileno()
+
+
+def _close(fd):
+    sock = _sockets.pop(fd, None)
+    if sock:
+        sock.close()
+    else:
+        os.close(fd)
+
+
 def _reopen(path, session):
     """Wait for a serial device that went away (a board reset, a cable pulled) and open it
     again.  Returns the new descriptor."""
@@ -416,7 +441,7 @@ def _reopen(path, session):
         # for a download instead of running the program)
         time.sleep(1.0)
         try:
-            fd = _open_device(path)
+            fd = _connect_net(path) if path.startswith("tcp://") else _open_device(path)
         except OSError:
             continue
         session.out_fd = fd
@@ -467,7 +492,7 @@ def read_input(session, fd, echo, reopen=None):
             session.feed([("text", "[view] %s closed: waiting for it to come back" % reopen)])
             session.out_fd = None
             try:
-                os.close(fd)
+                _close(fd)
             except OSError:
                 pass
             fd = _reopen(reopen, session)
@@ -559,6 +584,11 @@ def serve(program_path, input_path="-", image=None, port=8643, open_browser=True
                              "  cat /dev/cu.usbmodem1 | flowscript view %s > run.log\n"
                              "or give a saved file: flowscript view %s run.log" % (program_path, program_path))
         fd, label = sys.stdin.fileno(), "stdin"
+    elif input_path.startswith("tcp://"):               # a device over the network
+        try:
+            fd, label = _connect_net(input_path), input_path
+        except OSError as e:
+            raise SystemExit("flowscript view: %s: %s" % (input_path, e))
     else:
         fd, label = os.open(input_path, os.O_RDONLY), input_path
         if stat.S_ISCHR(os.fstat(fd).st_mode):          # a device: also send it requests
@@ -577,9 +607,13 @@ def serve(program_path, input_path="-", image=None, port=8643, open_browser=True
     if echo is None:
         echo = not sys.stdout.isatty()
     out = Echo(sys.stdout.buffer if echo else None, stamp=live)
-    device = input_path if input_path != "-" and stat.S_ISCHR(os.fstat(fd).st_mode) else None
+    net = input_path.startswith("tcp://")
+    device = input_path if net or (input_path != "-" and stat.S_ISCHR(os.fstat(fd).st_mode)) else None
     session.device_input = bool(device)
-    if device:
+    if net:
+        session.out_fd = fd
+        os.write(fd, b"#FC observe on\n")               # (a network client asks for the stream)
+    elif device:
         import fcntl
         if fcntl.fcntl(fd, fcntl.F_GETFL) & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR) == os.O_RDWR:
             session.out_fd = fd                 # opened read-write: requests can go to it

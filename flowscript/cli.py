@@ -147,7 +147,7 @@ def main(argv=None):
     p = sub.add_parser("view")
     p.add_argument("file")
     p.add_argument("input", nargs="?", default="-",
-                   help="a saved device log / recording, a serial device, or - (stdin, the default)")
+                   help="a saved device log / recording, a serial device, tcp://NAME.local (a device on Wi-Fi), or - (stdin, the default)")
     p.add_argument("--image", help="the .fsb the device runs, if it was not compiled from FILE.fs")
     p.add_argument("--port", type=int, default=8643)
     p.add_argument("--no-browser", action="store_true")

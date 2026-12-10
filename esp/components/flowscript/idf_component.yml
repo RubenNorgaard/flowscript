@@ -3,3 +3,4 @@ url: https://github.com/RubenNorgaard/flowscript
 license: MIT
 dependencies:
   idf: ">=5.3"
+  espressif/mdns: "^1.8"

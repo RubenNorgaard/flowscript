@@ -27,6 +27,13 @@
  * as the ESP port does with RTC memory.
  */
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
+#define _DEFAULT_SOURCE
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,11 +54,22 @@ static size_t slot_size[2];
 static uint8_t *builtin;
 static size_t builtin_len;
 
+/* who gets fsdev's output: the console or the network client that asked, or (output of
+ * its own: notices, frames) the console and an authenticated client */
+enum { REPLY_ALL, REPLY_CONSOLE, REPLY_CLIENT };
+static int replying = REPLY_ALL;
+static int client_fd = -1, client_authed;   /* the network client (--listen) */
+
 static void con_write(const char *s, size_t n, void *u)
 {
     (void)u;
-    fwrite(s, 1, n, stdout);
-    fflush(stdout);
+    if (replying != REPLY_CLIENT) {
+        fwrite(s, 1, n, stdout);
+        fflush(stdout);
+    }
+    if (client_fd >= 0 && (replying == REPLY_CLIENT || (replying == REPLY_ALL && client_authed)))
+        if (write(client_fd, s, n) < 0)
+            ;
 }
 
 static char *path(const char *name)
@@ -351,7 +369,7 @@ static void booting(void *u)
     fsble_reset(&ble);
 }
 
-static void bind(fs_vm *vm, void *u)
+static void bind_board(fs_vm *vm, void *u)
 {
     (void)u;
     fsble_bind(&ble, vm);
@@ -365,8 +383,8 @@ static void bind(fs_vm *vm, void *u)
     fs_set_clock(vm, clock_ms);
 }
 
-static const fsdev_port port = {"sim", con_write, slot_begin, slot_write, slot_image, kv_set, kv_get, bind, NULL,
-                                booting};
+static const fsdev_port port = {"sim", con_write, slot_begin, slot_write, slot_image, kv_set, kv_get, bind_board, NULL,
+                                booting, "flowscript-sim", NULL};
 
 /* "sim ble-..." lines: what a peer does */
 static void sim_ble(char *w)
@@ -447,25 +465,192 @@ static void maybe_sleep(void)
     fflush(stdout);
 }
 
+/* a console line: a request or "sim ..."; 0 for "sim quit" */
+static int console_line(char *line)
+{
+    char *w = line;
+    if (fsdev_line(&dev, line)) {
+        wifi_events();
+        maybe_sleep();
+        return 1;
+    }
+    if (strncmp(w, "sim ", 4))
+        return 1;
+    w += 4;
+    if (!strncmp(w, "tick ", 5)) {
+        long ms = strtol(w + 5, NULL, 10);
+        now_ms += ms;
+        fsdev_tick(&dev, (int32_t)ms);
+    } else if (!strncmp(w, "button ", 7)) {
+        fs_value v = fs_bool(atoi(w + 7));
+        fsdev_post(&dev, "button", &v, 1);
+    } else if (!strncmp(w, "gpio ", 5)) {
+        int pin = -1, level = 0;
+        sscanf(w + 5, "%d %d", &pin, &level);
+        if (pin >= 0 && pin < 64) {
+            gpio_in[pin] = level;
+            if (gpio_watched[pin]) {
+                fs_value v[2];
+                v[0] = fs_int(pin);
+                v[1] = fs_int(level);
+                fsdev_post(&dev, "gpio", v, 2);
+            }
+        }
+    } else if (!strncmp(w, "adc ", 4)) {
+        int ch = -1, mv = 0;
+        sscanf(w + 4, "%d %d", &ch, &mv);
+        if (ch >= 0 && ch < 16)
+            adc[ch] = mv;
+    } else if (!strncmp(w, "ble-", 4)) {
+        sim_ble(w);
+    } else if (!strncmp(w, "wifi-", 5)) {
+        sim_wifi(w);
+    } else if (!strncmp(w, "quit", 4)) {
+        return 0;
+    }
+    wifi_events();
+    maybe_sleep();
+    printf("#FN sim ok\n");
+    fflush(stdout);
+    return 1;
+}
+
+/* ---- the network (--listen PORT): fsdev's requests over TCP, after the token ---- */
+static int listen_fd = -1;
+static char client_buf[FSDEV_LINE_MAX + 64];
+static size_t client_len;
+
+static void client_close(void)
+{
+    if (client_fd >= 0)
+        close(client_fd);
+    client_fd = -1;
+    client_authed = 0;
+    client_len = 0;
+    replying = REPLY_ALL;
+}
+
+static int listen_on(int port_no)
+{
+    struct sockaddr_in a;
+    int one = 1;
+    if ((listen_fd = socket(AF_INET, SOCK_STREAM, 0)) < 0)
+        return -1;
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons((uint16_t)port_no);
+    if (bind(listen_fd, (struct sockaddr *)&a, sizeof a) || listen(listen_fd, 1))
+        return -1;
+    return 0;
+}
+
+/* bytes from the client: whole lines go to fsdev_remote_line; answers go back to it alone */
+static void client_bytes(const char *b, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n && client_fd >= 0; i++) {
+        if (b[i] != '\n') {
+            if (client_len < sizeof client_buf - 1)
+                client_buf[client_len++] = b[i];
+            continue;
+        }
+        client_buf[client_len] = 0;
+        client_len = 0;
+        replying = REPLY_CLIENT;
+        if (fsdev_remote_line(&dev, client_buf, &client_authed) < 0) {
+            client_close();             /* a wrong token: the connection ends */
+            return;
+        }
+        replying = REPLY_ALL;
+        wifi_events();
+        maybe_sleep();
+    }
+}
+
+static int loop(void)
+{
+    static char buf[FSDEV_LINE_MAX + 64];
+    size_t len = 0;
+    for (;;) {
+        fd_set r;
+        int top = 0, i;
+        ssize_t n;
+        char chunk[4096];
+        FD_ZERO(&r);
+        FD_SET(0, &r);
+        if (listen_fd >= 0) {
+            FD_SET(listen_fd, &r);
+            top = listen_fd;
+        }
+        if (client_fd >= 0) {
+            FD_SET(client_fd, &r);
+            top = client_fd > top ? client_fd : top;
+        }
+        if (select(top + 1, &r, NULL, NULL, NULL) < 0)
+            return 1;
+        if (listen_fd >= 0 && FD_ISSET(listen_fd, &r)) {
+            int c = accept(listen_fd, NULL, NULL);
+            if (c >= 0 && (client_fd >= 0 || !fsdev_has_token(&dev))) {
+                const char *busy = client_fd >= 0 ? "#FR err busy another client is connected\n"
+                                                  : "#FR err auth no token set on the device\n";
+                if (write(c, busy, strlen(busy)) < 0)
+                    ;
+                close(c);
+            } else if (c >= 0) {
+                client_fd = c;
+            }
+        }
+        if (client_fd >= 0 && FD_ISSET(client_fd, &r)) {
+            n = read(client_fd, chunk, sizeof chunk);
+            if (n <= 0)
+                client_close();
+            else
+                client_bytes(chunk, (size_t)n);
+        }
+        if (FD_ISSET(0, &r)) {
+            n = read(0, chunk, sizeof chunk);
+            if (n <= 0)
+                return 0;
+            for (i = 0; i < n; i++) {
+                if (chunk[i] != '\n') {
+                    if (len < sizeof buf - 2)
+                        buf[len++] = chunk[i];
+                    continue;
+                }
+                buf[len++] = '\n';
+                buf[len] = 0;
+                len = 0;
+                replying = strstr(buf, "#FC ") ? REPLY_CONSOLE : REPLY_ALL;    /* answers: to the console */
+                if (!console_line(buf))
+                    return 0;
+                replying = REPLY_ALL;
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
-    char line[FSDEV_LINE_MAX + 64];
-    int i;
+    int i, listen_port = 0;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--image") && i + 1 < argc) {
             if (!(builtin = read_all(argv[++i], &builtin_len))) {
                 fprintf(stderr, "fsdev-sim: cannot read %s\n", argv[i]);
                 return 1;
             }
+        } else if (!strcmp(argv[i], "--listen") && i + 1 < argc) {
+            listen_port = atoi(argv[++i]);
         } else if (!dir) {
             dir = argv[i];
         } else {
-            fprintf(stderr, "usage: fsdev-sim DIR [--image BUILTIN.fsb]\n");
+            fprintf(stderr, "usage: fsdev-sim DIR [--image BUILTIN.fsb] [--listen PORT]\n");
             return 2;
         }
     }
     if (!dir) {
-        fprintf(stderr, "usage: fsdev-sim DIR [--image BUILTIN.fsb]\n");
+        fprintf(stderr, "usage: fsdev-sim DIR [--image BUILTIN.fsb] [--listen PORT]\n");
         return 2;
     }
     for (i = 0; i < 64; i++)
@@ -477,52 +662,12 @@ int main(int argc, char **argv)
         printf("fsdev-sim: %s\n", fsdev_start(&dev, NULL, 0));
     else
         printf("fsdev-sim: no program\n");
-    fflush(stdout);
-    while (fgets(line, sizeof line, stdin)) {
-        char *w = line;
-        if (fsdev_line(&dev, line)) {
-            wifi_events();
-            maybe_sleep();
-            continue;
-        }
-        if (strncmp(w, "sim ", 4))
-            continue;
-        w += 4;
-        if (!strncmp(w, "tick ", 5)) {
-            long ms = strtol(w + 5, NULL, 10);
-            now_ms += ms;
-            fsdev_tick(&dev, (int32_t)ms);
-        } else if (!strncmp(w, "button ", 7)) {
-            fs_value v = fs_bool(atoi(w + 7));
-            fsdev_post(&dev, "button", &v, 1);
-        } else if (!strncmp(w, "gpio ", 5)) {
-            int pin = -1, level = 0;
-            sscanf(w + 5, "%d %d", &pin, &level);
-            if (pin >= 0 && pin < 64) {
-                gpio_in[pin] = level;
-                if (gpio_watched[pin]) {
-                    fs_value v[2];
-                    v[0] = fs_int(pin);
-                    v[1] = fs_int(level);
-                    fsdev_post(&dev, "gpio", v, 2);
-                }
-            }
-        } else if (!strncmp(w, "adc ", 4)) {
-            int ch = -1, mv = 0;
-            sscanf(w + 4, "%d %d", &ch, &mv);
-            if (ch >= 0 && ch < 16)
-                adc[ch] = mv;
-        } else if (!strncmp(w, "ble-", 4)) {
-            sim_ble(w);
-        } else if (!strncmp(w, "wifi-", 5)) {
-            sim_wifi(w);
-        } else if (!strncmp(w, "quit", 4)) {
-            break;
-        }
-        wifi_events();
-        maybe_sleep();
-        printf("#FN sim ok\n");
-        fflush(stdout);
+    if (listen_port && listen_on(listen_port)) {
+        fprintf(stderr, "fsdev-sim: cannot listen on port %d\n", listen_port);
+        return 1;
     }
-    return 0;
+    if (listen_port)
+        printf("fsdev-sim: listening on 127.0.0.1:%d\n", listen_port);
+    fflush(stdout);
+    return loop();
 }

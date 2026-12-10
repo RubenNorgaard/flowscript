@@ -161,7 +161,7 @@ and anything without one is left alone:
 | `#FN KIND WORDS...` | device | a notice: `log LEVEL "TEXT"`, `fault CODE PC STATE`, `start HOW`, `sleep MS` |
 | `#FS:...` | device | an observation frame (SPEC 10.4/10.5), while observed |
 
-Requests: `hello` (`ok fsdev 1 BOARD loaded|empty`), `status` (`run`, `board`,
+Requests: `hello` (`ok fsdev 1 BOARD loaded|empty NAME`), `status` (`run`, `board`,
 `image HASH NAME SLOT`, `state`, `param NAME VALUE`, `global I VALUE`, `fault ...`, `stat ...`),
 `params NAME VALUE ...` (atomic, as on fsd; kept in the device's store), `start`, `stop`,
 `reset`, `post EVENT ARGS`, `observe on|off` (kept across reboots; a keyframe first), and deploy:
@@ -177,6 +177,26 @@ it calls, and its hash (the CRC-32 the loader checks) is the one sent. Otherwise
 program carries on. Parameters the new program still has keep their values. There is
 one program per device, so there are no runner names, no lock-step `run`, and none of
 the `read`/`store` kinds: the board's externs are C functions.
+
+**Over the network.** A device on Wi-Fi also takes requests on TCP port 4747, with the
+same lines, and goes by `NAME.local` on mDNS (service `_flowscript._tcp`, TXT `board=`).
+The rules:
+
+- **A token first.** A network client must send `#FC auth TOKEN` before anything else. A
+  wrong token gets `#FR err auth ...`, and the device closes the connection.
+- **No token, no network.** A device with no token set refuses every network client.
+- **One client at a time.** A second one gets `#FR err busy`.
+- **Answers go to the requester.** The answer to a request goes only to whoever sent it, the
+  console or the client. The device's own output (notices, frames) goes to both.
+- **Console only for some requests.** These requests change the name and the token, and
+  they are refused from the network (`#FR err denied`):
+
+```
+#FC name [NEW]                   -> #FR ok NAME             (NEW: 1..32 of a-z, 0-9, '-')
+#FC token                        -> #FR ok set|none
+#FC token set TOKEN | clear      -> #FR ok                  (16..64 of A-Z, a-z, 0-9, '-', '_')
+#FC auth TOKEN                   -> #FR ok                  (on the console: always)
+```
 
 ## Decisions (from the review of the draft)
 

@@ -14,6 +14,8 @@
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_attr.h"
+#include "esp_mac.h"
+#include "lwip/sockets.h"
 #include "esp_partition.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
@@ -32,12 +34,13 @@
 #include "fsble_esp.h"
 #include "fsdev.h"
 #include "fsdev_esp.h"
+#include "fsnet_esp.h"
 #include "fswifi_esp.h"
 
 #define PART_SUBTYPE 0x40
 #define RTC_MAGIC 0x46534e50u           /* "FSNP" */
 
-enum { MSG_LINE, MSG_GPIO, MSG_EVENT };
+enum { MSG_LINE, MSG_GPIO, MSG_EVENT, MSG_NET };
 
 typedef struct {
     uint8_t kind;
@@ -47,6 +50,7 @@ typedef struct {
     char event[32];                     /* MSG_EVENT */
     fs_value args[FS_MAX_EVENT_ARGS];
     char *strs;                         /* MSG_EVENT: the str arguments' text (heap) */
+    int fd;                             /* MSG_NET: the client (pin: FSNET_OPEN/LINE/CLOSE) */
 } msg_t;
 
 static fsdev dev;
@@ -66,12 +70,59 @@ RTC_DATA_ATTR static uint32_t rtc_magic;
 RTC_DATA_ATTR static uint32_t rtc_len;
 RTC_DATA_ATTR static uint8_t rtc_snap[CONFIG_FLOWSCRIPT_RTC_SNAPSHOT_BYTES];
 
-/* ---- console ------------------------------------------------------------------------------- */
+/* ---- console and network client ---------------------------------------------------------- */
+/* fsdev's output goes to whoever asked: the console or the network client; output of its own
+ * (notices, frames) to the console and an authenticated client */
+enum { REPLY_ALL, REPLY_CONSOLE, REPLY_CLIENT };
+static int replying = REPLY_ALL;
+static int net_fd = -1, net_authed;
+static char default_name[24];
+
 static void con_write(const char *s, size_t n, void *u)
 {
     (void)u;
-    fwrite(s, 1, n, stdout);
-    fflush(stdout);
+    if (replying != REPLY_CLIENT) {
+        fwrite(s, 1, n, stdout);
+        fflush(stdout);
+    }
+    if (net_fd >= 0 && (replying == REPLY_CLIENT || (replying == REPLY_ALL && net_authed)) &&
+        send(net_fd, s, n, 0) < 0)
+        shutdown(net_fd, SHUT_RDWR);    /* gone or stuck: the network task closes it */
+}
+
+void fsdev_esp_net(int kind, int fd, const char *line)
+{
+    msg_t m = {.kind = MSG_NET, .pin = (int16_t)kind, .fd = fd};
+    if (line && !(m.line = strdup(line)))
+        return;
+    if (xQueueSend(queue, &m, pdMS_TO_TICKS(1000)) != pdTRUE)
+        free(m.line);
+}
+
+static void net_msg(msg_t *m)
+{
+    if (m->pin == FSNET_OPEN) {
+        net_fd = m->fd;
+        net_authed = 0;
+    } else if (m->pin == FSNET_CLOSE) {
+        if (net_fd == m->fd) {
+            close(net_fd);
+            net_fd = -1;
+            net_authed = 0;
+        }
+    } else if (m->fd == net_fd) {
+        replying = REPLY_CLIENT;
+        if (fsdev_remote_line(&dev, m->line, &net_authed) < 0)
+            shutdown(net_fd, SHUT_RDWR);  /* a wrong token: the connection ends */
+        replying = REPLY_ALL;
+    }
+    free(m->line);
+}
+
+static void net_changed(void *u)
+{
+    (void)u;
+    fsnet_esp_changed();
 }
 
 static void console_init(void)
@@ -161,6 +212,10 @@ static const uint8_t *slot_image(int slot, size_t len, void *u)
 static int kv_set(const char *key, const void *data, size_t n, void *u)
 {
     (void)u;
+    if (n == 0) {                       /* nothing: the key goes */
+        esp_err_t err = nvs_erase_key(nvs, key);
+        return (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) && nvs_commit(nvs) == ESP_OK ? 0 : -1;
+    }
     if (nvs_set_blob(nvs, key, data, n) != ESP_OK)
         return -1;
     return nvs_commit(nvs) == ESP_OK ? 0 : -1;
@@ -359,7 +414,7 @@ static int64_t clock_ms(fs_vm *vm, void *u)
     return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
 
-static void bind(fs_vm *vm, void *u)
+static void bind_board(fs_vm *vm, void *u)
 {
     int i;
     (void)u;
@@ -426,8 +481,12 @@ static void fs_task(void *arg)
         int64_t now;
         if (xQueueReceive(queue, &m, pdMS_TO_TICKS(10)) == pdTRUE) {
             if (m.kind == MSG_LINE) {
+                replying = REPLY_CONSOLE;
                 fsdev_line(&dev, m.line);
+                replying = REPLY_ALL;
                 free(m.line);
+            } else if (m.kind == MSG_NET) {
+                net_msg(&m);
             } else if (m.kind == MSG_GPIO) {
                 if (m.level != last_level[m.pin]) {
                     last_level[m.pin] = m.level;
@@ -505,7 +564,12 @@ esp_err_t fsdev_esp_start(const fsdev_esp_config *cfg)
     parts[0] = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, PART_SUBTYPE, "fs_a");
     parts[1] = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, PART_SUBTYPE, "fs_b");
     port = (fsdev_port){CONFIG_FLOWSCRIPT_BOARD_NAME, con_write, slot_begin, slot_write, slot_image,
-                        kv_set, kv_get, bind, NULL, booting};
+                        kv_set, kv_get, bind_board, NULL, booting, default_name, net_changed};
+    {
+        uint8_t mac[6] = {0};
+        esp_read_mac(mac, ESP_MAC_WIFI_STA);
+        snprintf(default_name, sizeof default_name, "flowscript-%02x%02x%02x", mac[3], mac[4], mac[5]);
+    }
     queue = xQueueCreate(16, sizeof(msg_t));
     fsble_esp_init();
     fswifi_esp_init(kv_set, kv_get);
@@ -518,5 +582,6 @@ esp_err_t fsdev_esp_start(const fsdev_esp_config *cfg)
     if (xTaskCreate(reader_task, "fs_console", 4096, NULL, cfg->priority, NULL) != pdPASS ||
         xTaskCreate(fs_task, "flowscript", cfg->stack_size, NULL, cfg->priority, NULL) != pdPASS)
         return ESP_ERR_NO_MEM;
+    fsnet_esp_start(&dev, CONFIG_FLOWSCRIPT_BOARD_NAME);    /* once on Wi-Fi: port 4747 and mDNS */
     return ESP_OK;
 }

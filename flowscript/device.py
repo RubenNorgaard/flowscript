@@ -2,6 +2,7 @@
 over its console, configure it and watch it.
 
     dev = flowscript.device.Device.open("/dev/ttyACM0")        # or Device.sim(dir) for c/fsdev-sim
+    dev = flowscript.device.Device.connect("kitchen.local")    # over Wi-Fi (the token: see below)
     dev.deploy(source, board="esp32c6-devkitc-1")             # checked against the board first
     dev.params(blink_ms=250)
     dev.status()["state"]
@@ -10,10 +11,17 @@ over its console, configure it and watch it.
 Requests are "#FC ..." lines; the device answers "#FR ..." and pushes "#FN ..." (logs, faults);
 the rest of the console (boot messages, the firmware's logs) passes by untouched (``on_console``).
 Only the standard library: the serial port is opened raw with termios.
+
+Over the network the device takes the same requests on TCP port 4747 once it is on Wi-Fi
+and has a token (set on the console: ``flowscript device --port P token set``).  A client
+gives the token first; the token and the device's name can only be changed on the console.
+The host keeps the tokens it set in ~/.flowscript/tokens.json, under the device's name.
 """
 
+import json
 import os
 import select
+import socket
 import subprocess
 import time
 import zlib
@@ -23,7 +31,72 @@ from .lexer import FlowError
 from .daemon import fmt_value, parse_value
 from .runner import split_words
 
-__all__ = ["Device", "DeviceError", "Notice"]
+__all__ = ["Device", "DeviceError", "Notice", "NET_PORT", "save_token", "find_token"]
+
+NET_PORT = 4747
+TOKENS = os.path.join(os.path.expanduser("~"), ".flowscript", "tokens.json")
+
+
+def _tokens():
+    try:
+        with open(TOKENS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_token(name, token):
+    """Keep a device's token (None: forget it) in ~/.flowscript/tokens.json, readable only by you."""
+    tokens = _tokens()
+    if token is None:
+        tokens.pop(name, None)
+    else:
+        tokens[name] = token
+    os.makedirs(os.path.dirname(TOKENS), mode=0o700, exist_ok=True)
+    fd = os.open(TOKENS + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(tokens, f, indent=1, sort_keys=True)
+    os.replace(TOKENS + ".tmp", TOKENS)
+
+
+def find_token(host):
+    """The token kept for a host: by its name ("kitchen", "kitchen.local") or as given."""
+    if os.environ.get("FLOWSCRIPT_TOKEN"):
+        return os.environ["FLOWSCRIPT_TOKEN"]
+    tokens = _tokens()
+    name = host[:-6] if host.endswith(".local") else host
+    return tokens.get(name) or tokens.get(host)
+
+
+def open_socket(host, port, timeout=10.0):
+    """A TCP connection, IPv4 first: a board answers mDNS for IPv4 only, and asking for any
+    family waits seconds for the IPv6 answer that never comes."""
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except socket.gaierror:
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    err = None
+    for fam, kind, proto, _name, addr in infos:
+        sock = socket.socket(fam, kind, proto)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(addr)
+        except OSError as e:
+            sock.close()
+            err = e
+            continue
+        sock.settimeout(None)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return sock
+    raise err or OSError("cannot reach %s" % host)
+
+
+def split_net(address):
+    """"host", "host:port" or "tcp://host[:port]" -> (host, port)."""
+    if address.startswith("tcp://"):
+        address = address[6:]
+    host, _, port = address.rpartition(":") if address.count(":") == 1 else (address, "", "")
+    return (host, int(port)) if port else (address, NET_PORT)
 
 Notice = namedtuple("Notice", "kind words")
 
@@ -46,6 +119,7 @@ class Device:
         self.notices = []
         self._buf = b""
         self.data = []
+        self.sock = None
 
     @classmethod
     def open(cls, port, baud=115200, **kw):
@@ -63,10 +137,30 @@ class Device:
         return cls(fd, fd, **kw)
 
     @classmethod
-    def sim(cls, directory, image=None, executable=None, **kw):
-        """Start the desktop simulator (c/fsdev-sim) on a state directory."""
+    def connect(cls, address, token=None, port=None, timeout=10.0, **kw):
+        """A device on the network ("kitchen.local", "192.168.1.20:4747"); the token is the
+        one given, $FLOWSCRIPT_TOKEN, or the one kept for its name."""
+        host, p = split_net(address)
+        token = token or find_token(host)
+        if not token:
+            raise DeviceError("auth", "no token for %s: give --token, or set one on the console "
+                                      "(flowscript device --port SERIAL token set)" % host)
+        sock = open_socket(host, port or p, timeout)
+        dev = cls(sock.fileno(), sock.fileno(), **kw)
+        dev.sock = sock
+        try:
+            dev.request("auth " + token)
+        except (DeviceError, ConnectionError, TimeoutError):
+            sock.close()
+            raise
+        return dev
+
+    @classmethod
+    def sim(cls, directory, image=None, executable=None, listen=None, **kw):
+        """Start the desktop simulator (c/fsdev-sim) on a state directory (listen: also take
+        network clients on this port of 127.0.0.1)."""
         exe = executable or os.path.join(os.path.dirname(__file__), "..", "c", "fsdev-sim")
-        cmd = [exe, directory] + (["--image", image] if image else [])
+        cmd = [exe, directory] + (["--image", image] if image else []) + (["--listen", str(listen)] if listen else [])
         env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0")
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         return cls(proc.stdout.fileno(), proc.stdin.fileno(), proc=proc, **kw)
@@ -80,6 +174,8 @@ class Device:
             self.proc.stdin.close()
             self.proc.wait(10)
             self.proc.stdout.close()
+        elif self.sock:
+            self.sock.close()
         else:
             os.close(self.rfd)
 
@@ -183,9 +279,20 @@ class Device:
             return self.hello()
 
     def hello(self):
-        """{"protocol", "board", "loaded"}"""
+        """{"protocol", "board", "loaded", "name"}"""
         ok = self.request("hello")
-        return {"protocol": int(ok[2]), "board": ok[3], "loaded": ok[4] == "loaded"}
+        return {"protocol": int(ok[2]), "board": ok[3], "loaded": ok[4] == "loaded",
+                "name": ok[5] if len(ok) > 5 else None}
+
+    def set_token(self, token=None):
+        """Give the device a token for the network (on the console; a new random one if None),
+        and keep it for the device's name.  Returns (name, token)."""
+        import secrets
+        token = token or secrets.token_urlsafe(24)
+        self.request("token set " + token)
+        name = self.request("name")[1]
+        save_token(name, token)
+        return name, token
 
     def status(self):
         """{"run", "board", "image", "program", "slot", "state", "params", "globals", "faults", "stats"}"""
@@ -261,7 +368,7 @@ class Device:
         self.request("observe " + ("on" if on else "off"))
 
 
-DEVICE_HELP = """flowscript device (--port SERIAL | --sim DIR) COMMAND ...
+DEVICE_HELP = """flowscript device (--port SERIAL | --net HOST[:PORT] [--token T] | --sim DIR) COMMAND ...
 
   hello                                 protocol, board, whether a program is loaded
   status                                state, parameters, variables, faults
@@ -272,19 +379,29 @@ DEVICE_HELP = """flowscript device (--port SERIAL | --sim DIR) COMMAND ...
   post EVENT [ARG ...]
   observe on|off                        '#FS:' frames on the console (flowscript view PORT)
   console                               print the console until Ctrl-C
+  name [NEW]                            the device's name on the network (NEW: console only)
+  token [set [TOKEN] | clear]           the network token (console only): set makes a random one
+                                        and keeps it in ~/.flowscript/tokens.json for the name
   boards                                the supported boards
+
+--net reaches a device over Wi-Fi: its name ("kitchen.local") or address, port 4747.  The
+token is --token, $FLOWSCRIPT_TOKEN, or the one kept when it was set.
 """
 
 
 def device_main(argv):
     import sys
     from .boards import BOARDS
-    port = sim = None
-    while argv and argv[0] in ("--port", "--sim"):
+    port = sim = net = token = None
+    while argv and argv[0] in ("--port", "--sim", "--net", "--token"):
         if len(argv) < 2:
             break
         if argv[0] == "--port":
             port = argv[1]
+        elif argv[0] == "--net":
+            net = argv[1]
+        elif argv[0] == "--token":
+            token = argv[1]
         else:
             sim = argv[1]
         argv = argv[2:]
@@ -295,11 +412,15 @@ def device_main(argv):
         for b in sorted(BOARDS):
             print("%-22s %s" % (b, BOARDS[b]))
         return 0
-    if not port and not sim:
-        print("flowscript device: give --port SERIAL or --sim DIR", file=sys.stderr)
+    if not port and not sim and not net:
+        print("flowscript device: give --port SERIAL, --net HOST or --sim DIR", file=sys.stderr)
         return 2
     cmd, rest = argv[0], argv[1:]
-    dev = Device.open(port) if port else Device.sim(sim)
+    try:
+        dev = Device.open(port) if port else Device.connect(net, token) if net else Device.sim(sim)
+    except (DeviceError, OSError) as e:
+        print("flowscript device: %s" % e, file=sys.stderr)
+        return 1
     dev.on_console = lambda line: print(line, file=sys.stderr)
     dev.on_notice = lambda n: print("%s %s" % (n.kind, " ".join(n.words)), file=sys.stderr)
     try:
@@ -327,6 +448,13 @@ def device_main(argv):
             print("image %s running" % h)
         elif cmd == "hello":
             print(dev.hello())
+        elif cmd == "token" and rest and rest[0] == "set" and len(rest) <= 2:
+            name, tok = dev.set_token(rest[1] if len(rest) > 1 else None)
+            print("token set: reach it as  flowscript device --net %s.local ...  (kept in %s)" % (name, TOKENS))
+        elif cmd == "token" and rest == ["clear"]:
+            dev.request("token clear")
+            save_token(dev.request("name")[1], None)
+            print("token cleared: the device takes no network clients")
         elif cmd == "status":
             dev.request("status")
             for d in dev.data:

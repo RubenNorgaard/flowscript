@@ -423,7 +423,124 @@ static void req_deploy(fsdev *d, char **w, int n)
     }
 }
 
+/* ---- the network: name and token ---------------------------------------------------------- */
+void fsdev_name(fsdev *d, char *out, size_t cap)
+{
+    long n = d->port->kv_get ? d->port->kv_get("name", out, cap - 1, d->port->user) : -1;
+    if (n > 0)
+        out[n] = 0;
+    else
+        snprintf(out, cap, "%s", d->port->default_name ? d->port->default_name : "flowscript");
+}
+
+static long get_token(fsdev *d, char *out, size_t cap)
+{
+    long n = d->port->kv_get ? d->port->kv_get("token", out, cap - 1, d->port->user) : -1;
+    if (n < FSDEV_TOKEN_MIN)
+        n = 0;
+    out[n] = 0;
+    return n;
+}
+
+int fsdev_has_token(fsdev *d)
+{
+    char t[FSDEV_TOKEN_MAX + 1];
+    return get_token(d, t, sizeof t) > 0;
+}
+
+/* letters, digits, '-' and '_' (and for a name: lower case, digits and '-') */
+static int plain(const char *s, size_t lo, size_t hi, int name)
+{
+    size_t n = strlen(s), i;
+    if (n < lo || n > hi)
+        return 0;
+    for (i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
+              (!name && ((c >= 'A' && c <= 'Z') || c == '_'))))
+            return 0;
+    }
+    return !name || (s[0] != '-' && s[n - 1] != '-');
+}
+
+static void req_name(fsdev *d, char **w, int n)
+{
+    char name[FSDEV_NAME_MAX + 1];
+    if (n == 2) {
+        if (d->remote)
+            ERR("denied the name is changed on the console");
+        if (!plain(w[1], 1, FSDEV_NAME_MAX, 1))
+            ERR("arg a name is 1..%d of a-z, 0-9 and '-'", FSDEV_NAME_MAX);
+        if (!d->port->kv_set || d->port->kv_set("name", w[1], strlen(w[1]), d->port->user))
+            ERR("flash the name was not kept");
+        if (d->port->net_changed)
+            d->port->net_changed(d->port->user);
+    } else if (n != 1) {
+        ERR("arg name [NEW]");
+    }
+    fsdev_name(d, name, sizeof name);
+    outf(d, "#FR ok %s\n", name);
+}
+
+static void req_token(fsdev *d, char **w, int n)
+{
+    char t[FSDEV_TOKEN_MAX + 1];
+    if (n == 1) {
+        outf(d, "#FR ok %s\n", get_token(d, t, sizeof t) ? "set" : "none");
+        return;
+    }
+    if (d->remote)
+        ERR("denied the token is changed on the console");
+    if (n == 3 && !strcmp(w[1], "set")) {
+        if (!plain(w[2], FSDEV_TOKEN_MIN, FSDEV_TOKEN_MAX, 0))
+            ERR("arg a token is %d..%d of A-Z, a-z, 0-9, '-' and '_'", FSDEV_TOKEN_MIN, FSDEV_TOKEN_MAX);
+        if (!d->port->kv_set || d->port->kv_set("token", w[2], strlen(w[2]), d->port->user))
+            ERR("flash the token was not kept");
+    } else if (n == 2 && !strcmp(w[1], "clear")) {
+        if (d->port->kv_set)
+            d->port->kv_set("token", "", 0, d->port->user);
+    } else {
+        ERR("arg token [set TOKEN | clear]");
+    }
+    if (d->port->net_changed)
+        d->port->net_changed(d->port->user);
+    out(d, "#FR ok\n");
+}
+
 static void request(fsdev *d, char **w, int n);
+
+int fsdev_remote_line(fsdev *d, char *line, int *authed)
+{
+    char *p = strstr(line, "#FC ");
+    int rc;
+    if (!p)
+        return 0;
+    if (!*authed) {
+        char t[FSDEV_TOKEN_MAX + 1], given[FSDEV_TOKEN_MAX + 2];
+        long n = get_token(d, t, sizeof t);
+        size_t i, len;
+        unsigned diff;
+        if (sscanf(p + 4, "auth %65s", given) != 1) {
+            out(d, "#FR err auth give the token first (#FC auth TOKEN)\n");
+            return -1;
+        }
+        len = strlen(given);
+        diff = n == 0 || len != (size_t)n;
+        for (i = 0; i < len && i < (size_t)n; i++)      /* (the same time for every wrong token) */
+            diff |= (unsigned)(t[i] ^ given[i]);
+        if (diff) {
+            out(d, "#FR err auth wrong token\n");
+            return -1;
+        }
+        *authed = 1;
+        out(d, "#FR ok\n");
+        return 1;
+    }
+    d->remote = 1;
+    rc = fsdev_line(d, line);
+    d->remote = 0;
+    return rc;
+}
 
 int fsdev_line(fsdev *d, char *line)
 {
@@ -447,8 +564,16 @@ int fsdev_line(fsdev *d, char *line)
 static void request(fsdev *d, char **w, int n)
 {
     if (!strcmp(w[0], "hello")) {
-        outf(d, "#FR ok fsdev %d %s %s\n", FSDEV_PROTOCOL, d->port->board ? d->port->board : "-",
-             d->loaded ? "loaded" : "empty");
+        char name[FSDEV_NAME_MAX + 1];
+        fsdev_name(d, name, sizeof name);
+        outf(d, "#FR ok fsdev %d %s %s %s\n", FSDEV_PROTOCOL, d->port->board ? d->port->board : "-",
+             d->loaded ? "loaded" : "empty", name);
+    } else if (!strcmp(w[0], "name")) {
+        req_name(d, w, n);
+    } else if (!strcmp(w[0], "token")) {
+        req_token(d, w, n);
+    } else if (!strcmp(w[0], "auth")) {
+        out(d, "#FR ok\n");                    /* (the console needs none) */
     } else if (!strcmp(w[0], "status") && n == 1) {
         req_status(d);
     } else if (!strncmp(w[0], "deploy-", 7)) {
