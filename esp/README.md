@@ -132,3 +132,30 @@ Examples, in `examples/ble/`:
 
 Try a peripheral with nRF Connect or LightBlue on a phone. On the desktop simulator,
 `sim ble-...` lines play the phone (see `c/fsdev_sim.c`).
+
+## Wi-Fi
+
+The board keeps a list of up to 10 Wi-Fi networks (SSID and password) in NVS. The list
+survives reboots, new deploys and deep sleep. While Wi-Fi is enabled (the default, which
+is also kept) and the list isn't empty, the board connects on its own: at power-up, before
+any program runs, and again whenever the connection drops. It scans, picks the strongest
+known network in range and connects. When no known network is in range it scans again,
+waiting from 2 s up to a minute between tries.
+
+```
+wifi_add("Home", "secret123")      # false if the list is full or the SSID/password won't do
+wifi_remove("Home")                # leaves it, if connected to it
+wifi_count()  wifi_ssid(i)         # the list (SSIDs only: passwords can't be read back)
+wifi_enable(false)                 # the radio off, also after reboots
+wifi_network()  wifi_ip()  wifi_rssi()
+on wifi_connected(ssid, ip):  ...
+on wifi_disconnected(ssid, reason):  ...
+```
+
+A failed attempt (a wrong password, for example) shows on the console as
+`#FN wifi-failed SSID REASON`, using the ESP-IDF reason codes (15 is a wrong password).
+`examples/wifi/wifi_setup.fs` manages the list from a phone over Bluetooth LE: add a network,
+list them, and remove one.
+
+Passwords are stored in NVS as plain text. Enable NVS encryption (flash encryption) on a
+product. They also pass through the script, so a viewer following the program sees them.

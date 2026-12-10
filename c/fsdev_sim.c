@@ -20,6 +20,9 @@
  *   sim ble-scan-done N                 (ble_scan_done)
  *   sim ble-value CONN UUID HEX         a read answer or a notification (ble_value)
  *   sim ble-failed CONN UUID CODE       (ble_failed)
+ * and Wi-Fi (fswifi): "WIFI on|off N" when the list or wifi_enable changes, and
+ *   sim wifi-up SSID IP RSSI            connected to a known network (wifi_connected)
+ *   sim wifi-down REASON                the connection dropped (wifi_disconnected)
  * deep_sleep(ms) snapshots the program, "reboots" (init again) and resumes it with wake(1),
  * as the ESP port does with RTC memory.
  */
@@ -31,12 +34,14 @@
 #include "fsble.h"
 #include "fsdev.h"
 #include "fs_text.h"
+#include "fswifi.h"
 
 static const char *dir;
 static int64_t now_ms;
 static int gpio_in[64], gpio_watched[64], adc[16], sleep_ms = -1;
 static fsdev dev;
 static fsble ble;
+static fswifi wifi;
 static uint8_t *slots[2];
 static size_t slot_size[2];
 static uint8_t *builtin;
@@ -291,6 +296,55 @@ static void ble_say(const char *text, void *u)
 static const fsble_port ble_port = {ble_apply, ble_changed, ble_scan, ble_connect, ble_disconnect, ble_read,
                                     ble_write, ble_subscribe, ble_say, NULL, NULL};
 
+/* ---- the sim board's Wi-Fi ---- */
+static int kv_set(const char *key, const void *data, size_t n, void *u);
+static long kv_get(const char *key, void *data, size_t cap, void *u);
+
+static char wifi_left[FSWIFI_SSID_MAX + 1];  /* a network let go of, to report after the handler */
+
+static void wifi_changed(fswifi *w, void *u)
+{
+    (void)u;
+    printf("WIFI %s %d\n", w->enabled ? "on" : "off", w->n);
+    if (w->network[0] && (!w->enabled || fswifi_find(w, w->network) < 0)) {
+        strcpy(wifi_left, w->network);  /* (as the radio would: it lets go of a removed network) */
+        fswifi_link(w, NULL, NULL, 0);
+    }
+}
+
+/* events of the radio's own, raised between handlers (as the ESP port's queue does) */
+static void wifi_events(void)
+{
+    if (wifi_left[0]) {
+        fs_value v[2];
+        v[0] = fs_cstr(wifi_left);
+        v[1] = fs_int(8);               /* "deauth: leaving" */
+        fsdev_post(&dev, "wifi_disconnected", v, 2);
+        wifi_left[0] = 0;
+    }
+}
+
+static const fswifi_port wifi_port = {kv_set, kv_get, wifi_changed, NULL, NULL};
+
+static void sim_wifi(char *w)
+{
+    char ssid[FSWIFI_SSID_MAX + 1], ip[16];
+    fs_value v[2];
+    int rssi = 0, reason = 0;
+    if (sscanf(w, "wifi-up %32s %15s %d", ssid, ip, &rssi) == 3) {
+        fswifi_link(&wifi, ssid, ip, rssi);
+        v[0] = fs_cstr(ssid);
+        v[1] = fs_cstr(ip);
+        fsdev_post(&dev, "wifi_connected", v, 2);
+    } else if (sscanf(w, "wifi-down %d", &reason) == 1 && wifi.network[0]) {
+        strcpy(ssid, wifi.network);
+        fswifi_link(&wifi, NULL, NULL, 0);
+        v[0] = fs_cstr(ssid);
+        v[1] = fs_int(reason);
+        fsdev_post(&dev, "wifi_disconnected", v, 2);
+    }
+}
+
 static void booting(void *u)
 {
     (void)u;
@@ -301,6 +355,7 @@ static void bind(fs_vm *vm, void *u)
 {
     (void)u;
     fsble_bind(&ble, vm);
+    fswifi_bind(&wifi, vm);
     fs_bind(vm, "led", x_led);
     fs_bind(vm, "gpio_write", x_gpio_write);
     fs_bind(vm, "gpio_read", x_gpio_read);
@@ -331,7 +386,7 @@ static void sim_ble(char *w)
         v[0] = fs_int(x);
         v[1] = fs_int(y);
         fsdev_post(&dev, "ble_disconnected", v, 2);
-    } else if (sscanf(w, "ble-write %d %127s", &x, b) == 2) {
+    } else if (sscanf(w, "ble-write %d %127s", &x, b) >= 1) {      /* (no HEX: an empty value) */
         int32_t value = 0;
         if ((n = fst_unhex(b, data, sizeof data)) < 0 ||
             fsble_written(&ble, x, data, (size_t)n, &value, text, sizeof text) < 0) {
@@ -416,6 +471,7 @@ int main(int argc, char **argv)
     for (i = 0; i < 64; i++)
         gpio_in[i] = 1;             /* inputs with pull-ups */
     fsble_init(&ble, &ble_port);
+    fswifi_init(&wifi, &wifi_port);
     printf("fsdev-sim: board sim\n");
     if (fsdev_init(&dev, &port, builtin, builtin_len) == 0)
         printf("fsdev-sim: %s\n", fsdev_start(&dev, NULL, 0));
@@ -425,6 +481,7 @@ int main(int argc, char **argv)
     while (fgets(line, sizeof line, stdin)) {
         char *w = line;
         if (fsdev_line(&dev, line)) {
+            wifi_events();
             maybe_sleep();
             continue;
         }
@@ -457,9 +514,12 @@ int main(int argc, char **argv)
                 adc[ch] = mv;
         } else if (!strncmp(w, "ble-", 4)) {
             sim_ble(w);
+        } else if (!strncmp(w, "wifi-", 5)) {
+            sim_wifi(w);
         } else if (!strncmp(w, "quit", 4)) {
             break;
         }
+        wifi_events();
         maybe_sleep();
         printf("#FN sim ok\n");
         fflush(stdout);

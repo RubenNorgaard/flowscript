@@ -15,8 +15,8 @@
  * requests ("#FC ..."): deploy (to the image slot that isn't running, partitions fs_a and
  * fs_b), params (kept in NVS), status, observe ('#FS:' lines for `flowscript view`).
  * The board's externs and events are flowscript/boards/esp32_devkit.fsh: led, gpio_write,
- * gpio_read, gpio_watch, adc_mv, deep_sleep, the ble_* externs (with CONFIG_BT_NIMBLE_ENABLED);
- * button, gpio, wake, the ble_* events.  Add your own with
+ * gpio_read, gpio_watch, adc_mv, deep_sleep, the ble_* externs (with CONFIG_BT_NIMBLE_ENABLED),
+ * the wifi_* externs; button, gpio, wake, the ble_* and wifi_* events.  Add your own with
  * cfg.externs, and raise events from your code with fsdev_esp_post().
  */
 #pragma once

@@ -99,3 +99,38 @@ event ble_scan_done(int found)
 event ble_value(int conn, str uuid, int value, str text)
 # ble_read, ble_write or ble_subscribe failed (code: the ATT or host error).
 event ble_failed(int conn, str uuid, int code)
+
+# ---- Wi-Fi ----------------------------------------------------------------------------------
+# The board keeps a list of up to 10 networks (SSID and password) in flash: it survives
+# reboots, new deploys and deep sleep.  While Wi-Fi is enabled (the default, also kept) and
+# the list isn't empty, the board connects on its own to the strongest known network in
+# range, and again whenever the connection drops, whatever program runs.  Passwords can be
+# added but not read back.  Example: examples/wifi/ in the repository.
+
+# Add a network, or give a known one a new password: an SSID of 1..32 bytes, and a password
+# of 8..63 characters ("" for an open network).  false if the list is full (10) or the
+# SSID or password won't do.
+extern wifi_add(str ssid, str password) -> bool
+# Forget a network; false if it isn't known.  If the board is connected to it, it leaves.
+extern wifi_remove(str ssid) -> bool
+# Forget all networks.  @action
+extern wifi_clear()
+# How many networks are known.  @read
+extern wifi_count() -> int
+# The SSID of known network i (0 .. wifi_count() - 1); "" beyond.  @read
+extern wifi_ssid(int i) -> str
+# Connect on its own (true), or leave Wi-Fi off (false).  Kept across reboots.  @action
+extern wifi_enable(bool enabled)
+# @read
+extern wifi_enabled() -> bool
+# The network the board is connected to ("" if none), its IP address, and its signal (dBm).  @read
+extern wifi_network() -> str
+# @read
+extern wifi_ip() -> str
+# @read
+extern wifi_rssi() -> int
+
+# Connected to a known network, with this IP address.
+event wifi_connected(str ssid, str ip)
+# The connection ended (reason: the Wi-Fi reason code).  The board looks for a known network again.
+event wifi_disconnected(str ssid, int reason)

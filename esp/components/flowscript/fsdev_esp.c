@@ -32,6 +32,7 @@
 #include "fsble_esp.h"
 #include "fsdev.h"
 #include "fsdev_esp.h"
+#include "fswifi_esp.h"
 
 #define PART_SUBTYPE 0x40
 #define RTC_MAGIC 0x46534e50u           /* "FSNP" */
@@ -369,6 +370,7 @@ static void bind(fs_vm *vm, void *u)
     fs_bind(vm, "adc_mv", x_adc_mv);
     fs_bind(vm, "deep_sleep", x_deep_sleep);
     fsble_esp_bind(vm);
+    fswifi_esp_bind(vm);
     for (i = 0; i < config.n_externs; i++)
         fs_bind(vm, config.externs[i].name, config.externs[i].fn);
     fs_set_clock(vm, clock_ms);
@@ -506,6 +508,7 @@ esp_err_t fsdev_esp_start(const fsdev_esp_config *cfg)
                         kv_set, kv_get, bind, NULL, booting};
     queue = xQueueCreate(16, sizeof(msg_t));
     fsble_esp_init();
+    fswifi_esp_init(kv_set, kv_get);
     if (!queue)
         return ESP_ERR_NO_MEM;
     console_init();

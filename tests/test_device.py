@@ -280,5 +280,79 @@ state a:
         self.assertIn("BLE write refused", self.console)          # not writable
 
 
+class SimWifi(_SimBoard):
+    """Wi-Fi (c/fswifi.c) on the sim board: the list is kept, sim wifi-... plays the radio."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(EXAMPLES, "..", "wifi", "wifi_setup.fs")) as f:
+            self.src = f.read()
+        self.console.clear()
+        self.dev.deploy(self.src, board="sim")
+        # the characteristics: 1 ssid, 2 password, 3 remove, 4 index, 5 entry, 6 count, 7 status, 8 result
+
+    def lines(self, *lines):
+        self.console.clear()
+        for line in lines:
+            self.dev.send(line)
+        self.dev.request("hello")
+        return [c for c in self.console if c.startswith(("BLE", "LED", "WIFI"))]
+
+    def text(self, ch):
+        line = self.lines("sim ble-read %d" % ch)[-1]
+        return bytes.fromhex(line.split()[3] if len(line.split()) > 3 else "").decode()
+
+    def write_text(self, ch, text):
+        return self.lines("sim ble-write %d %s" % (ch, text.encode().hex()))
+
+    def test_example_fits_the_board(self):
+        self.assertEqual(flowscript.boards.profile("xiao-esp32c6").check(flowscript.compile(self.src)), [])
+
+    def test_add_list_remove_over_ble(self):
+        self.assertEqual(self.text(7), "not connected")
+        self.write_text(2, "secret123")
+        self.assertEqual(self.text(8), "write the ssid first")
+        self.write_text(1, "Home")
+        self.assertEqual(self.write_text(2, "secret123")[0], "WIFI on 1")
+        self.assertEqual(self.text(8), "added Home")
+        self.write_text(1, "Cabin")
+        self.write_text(2, "")                                  # an open network
+        self.write_text(1, "Office")
+        self.write_text(2, "short")
+        self.assertEqual(self.text(8), "refused: a password is 8..63 characters")
+        self.assertEqual(self.lines("sim ble-read 6"), ["BLE value 6 02"])
+        self.lines("sim ble-write 4 01")
+        self.assertEqual(self.text(5), "Cabin")
+        # the radio connects; the phone sees it
+        self.assertEqual(self.lines("sim wifi-up Home 192.168.1.20 -55"), ["LED 0 40 0", "BLE notify 7 " +
+                         "connected Home 192.168.1.20".encode().hex()])
+        # forgetting the network it is on: it leaves
+        self.assertEqual(self.write_text(3, "Home"), ["WIFI on 1", "BLE notify 8 " + "removed Home".encode().hex(),
+                         "BLE notify 6 01", "LED 0 0 0", "BLE notify 7 " + "not connected".encode().hex()])
+        self.assertEqual(self.text(8), "removed Home")
+        self.write_text(3, "Nowhere")
+        self.assertEqual(self.text(8), "no network Nowhere")
+        self.lines("sim ble-write 4 00")
+        self.assertEqual(self.text(5), "Cabin")
+
+    def test_ten_at_most_and_kept_across_reboots(self):
+        for i in range(10):
+            self.write_text(1, "net%d" % i)
+            self.write_text(2, "password%d" % i)
+        self.write_text(1, "net10")
+        self.write_text(2, "password10")
+        self.assertEqual(self.text(8), "list full: remove one first")
+        self.write_text(1, "net3")
+        self.write_text(2, "new password")                     # a known one: a new password
+        self.assertEqual(self.text(8), "added net3")
+        self.reboot()
+        self.dev.request("hello")
+        self.assertEqual(self.lines("sim ble-read 6"), ["BLE value 6 0a"])
+        self.lines("sim ble-write 4 09")
+        self.assertEqual(self.text(5), "net9")
+        with open(os.path.join(self.dir, "kv_wifi"), "rb") as f:
+            self.assertIn(b"new password", f.read())
+
+
 if __name__ == "__main__":
     unittest.main()
