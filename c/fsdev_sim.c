@@ -57,6 +57,13 @@ static size_t builtin_len;
 /* who gets fsdev's output: the console or the network client that asked, or (output of
  * its own: notices, frames) the console and an authenticated client */
 enum { REPLY_ALL, REPLY_CONSOLE, REPLY_CLIENT };
+
+/* write to a socket; a client that went away is noticed when its read ends */
+static void put(int fd, const void *s, size_t n)
+{
+    ssize_t r = write(fd, s, n);
+    (void)r;
+}
 static int replying = REPLY_ALL;
 static int client_fd = -1, client_authed;   /* the network client (--listen) */
 
@@ -68,8 +75,7 @@ static void con_write(const char *s, size_t n, void *u)
         fflush(stdout);
     }
     if (client_fd >= 0 && (replying == REPLY_CLIENT || (replying == REPLY_ALL && client_authed)))
-        if (write(client_fd, s, n) < 0)
-            ;
+        put(client_fd, s, n);
 }
 
 static char *path(const char *name)
@@ -595,8 +601,7 @@ static int loop(void)
             if (c >= 0 && (client_fd >= 0 || !fsdev_has_token(&dev))) {
                 const char *busy = client_fd >= 0 ? "#FR err busy another client is connected\n"
                                                   : "#FR err auth no token set on the device\n";
-                if (write(c, busy, strlen(busy)) < 0)
-                    ;
+                put(c, busy, strlen(busy));
                 close(c);
             } else if (c >= 0) {
                 client_fd = c;
