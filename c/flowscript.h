@@ -6,10 +6,11 @@
  * <string.h> and <math.h> (floor, ceil, sqrt, exp, log, pow, fmod: link -lm).
  * Build with -ffp-contract=off so float results match the Python VM bit for bit.
  *
- * Values are typed (fs_value): int (int32), float (double), str and time
- * (int64 ms since 1970-01-01T00:00:00Z).  Run-time strings live in FS_STR_BYTES of
- * string memory inside fs_vm, any length and any number of them; when it is full the
- * strings nothing refers to any more are reclaimed and the rest compacted (SPEC 7.1).
+ * Values are typed (fs_value): int (int32), float (double), str, bool, time
+ * (int64 ms since 1970-01-01T00:00:00Z) and json.  Run-time strings and json arrays and
+ * objects live in FS_MEM_BYTES of memory inside fs_vm, any size and any number of them;
+ * when it is full the values nothing refers to any more are reclaimed and the rest
+ * compacted (SPEC 7.1).
  *
  * ---------------------------------------------------------------------------
  * Typical use
@@ -89,11 +90,16 @@ extern "C" {
 #ifndef FS_MAX_EVENT_ARGS
 #define FS_MAX_EVENT_ARGS 8
 #endif
-/* Memory for strings made at run time (SPEC 7.1).  A string of n bytes costs
- * FS_STR_COST(n): a 4-byte header, the bytes and a NUL, rounded up to 4.  At most
- * 262140.  The old FS_STR_SLOTS x FS_STR_LEN settings still work (deprecated): they
- * give the memory those slots would have held. */
+/* Memory for what is made at run time (SPEC 7.1): strings and json containers.
+ * A string of n bytes costs FS_STR_COST(n): a 4-byte header, the bytes and a NUL,
+ * rounded up to 4; a json array 8 + 12 per entry of capacity, an object 8 + 16.
+ * FS_MEM_BYTES is at most 131068.  It was called FS_STR_BYTES (still accepted); the
+ * old FS_STR_SLOTS x FS_STR_LEN settings still work too (deprecated): they give the
+ * memory those slots would have held. */
 #define FS_STR_COST(n) (4u + 4u * (((unsigned long)(n) + 4u) / 4u))
+#if defined(FS_MEM_BYTES) && !defined(FS_STR_BYTES)
+#define FS_STR_BYTES FS_MEM_BYTES
+#endif
 #ifndef FS_STR_BYTES
 #if defined(FS_STR_SLOTS) || defined(FS_STR_LEN)
 #ifndef FS_STR_SLOTS
@@ -107,7 +113,16 @@ extern "C" {
 #define FS_STR_BYTES 1152    /* what 16 strings of 64 bytes take */
 #endif
 #endif
+#ifndef FS_MEM_BYTES
+#define FS_MEM_BYTES FS_STR_BYTES
+#endif
 #define FS_STR_WORDS ((unsigned)(FS_STR_BYTES) / 4u)
+/* FS_MEM_BYTES (FS_STR_BYTES) is at most 131068 */
+typedef char fs_mem_bytes_at_most_131068[(FS_STR_WORDS <= 0x7FFFu) ? 1 : -1];
+/* json values nested deeper than this are fault 14 */
+#ifndef FS_JSON_DEPTH
+#define FS_JSON_DEPTH 16
+#endif
 
 /* ---- optional features ---------------------------------------------------
  * Define any of these to leave a feature out of the VM: less code, and smaller
@@ -152,6 +167,12 @@ extern "C" {
 #else
 #define FS_HAS_TEXT 1
 #endif
+/* FS_NO_JSON leaves out json values (image format 7); without FS_HAS_STR there is no json */
+#if defined(FS_NO_JSON) || !FS_HAS_STR
+#define FS_HAS_JSON 0
+#else
+#define FS_HAS_JSON 1
+#endif
 
 /* ---- return / error codes ------------------------------------------------ */
 #define FS_OK             0
@@ -194,10 +215,12 @@ extern "C" {
                                        pending transition and queue are dropped */
 #define FS_FAULT_TYPE           10  /* a value of the wrong type (bad bytecode, or an
                                        extern returned the wrong type)          */
-#define FS_FAULT_NO_STRINGS     11  /* the strings in use fill FS_STR_BYTES     */
-#define FS_FAULT_STR_LONG       12  /* a string that can never fit: FS_STR_COST(n) >
-                                       FS_STR_BYTES, or more than 65535 bytes   */
-#define FS_FAULT_VALUE          13  /* invalid conversion: int("x"), time(2026, 13, 1), ... */
+#define FS_FAULT_NO_STRINGS     11  /* the strings and json in use fill FS_MEM_BYTES */
+#define FS_FAULT_STR_LONG       12  /* a value that can never fit: its cost >
+                                       FS_MEM_BYTES, or a string over 65535 bytes */
+#define FS_FAULT_VALUE          13  /* invalid conversion: int("x"), time(2026, 13, 1),
+                                       a bad json path or text, ...              */
+#define FS_FAULT_JSON_DEPTH     14  /* json nested deeper than FS_JSON_DEPTH       */
 
 /* ---- values ------------------------------------------------------------------ */
 #define FS_INT   0
@@ -207,6 +230,10 @@ extern "C" {
 #define FS_CSTR  4              /* host -> VM only: a NUL-terminated C string to copy
                                    (extern results, fs_post arguments); see fs_cstr() */
 #define FS_NONE_TYPE 4          /* fs_extern_ret(): the extern returns nothing */
+#define FS_JSON  6              /* a json array or object: as.s refers to it in memory (image
+                                   format 7).  A json value that is a scalar is just that
+                                   value (FS_INT, FS_FLOAT, FS_STR, FS_BOOL) or FS_NULL. */
+#define FS_NULL  7              /* json null */
 #define FS_BOOL  5              /* true/false in as.i (1/0); image format 6.  A host may give an
                                    FS_INT where a bool is expected (non-zero: true) and an
                                    FS_BOOL where an int is (1/0) */
@@ -350,6 +377,7 @@ struct fs_vm {
     uint8_t  loaded;
     uint8_t  bools;             /* image format 6: comparisons and logic give FS_BOOL (5: int 0/1) */
     uint8_t  ext_stride;        /* bytes per externs_tab entry: 8, or 12 in format 6 */
+    uint8_t  json;              /* image format 7: json instructions allowed */
 
     /* --- host bindings --- */
     fs_extern_fn bound[FS_MAX_EXTERNS];

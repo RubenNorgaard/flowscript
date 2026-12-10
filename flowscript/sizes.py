@@ -9,55 +9,87 @@ Three separate budgets matter on a device:
 * the **C interpreter code** (flowscript.c) – fixed, independent of the program.
 """
 
-from .bytecode import Program, decode, BUILTIN_EVENTS, features, FEATURES, FLAG_STR
+from .bytecode import Program, decode, BUILTIN_EVENTS, features, FEATURES, FLAG_STR, FLAG_JSON
 from .values import BUILTINS, template_args
 
 # C VM defaults (c/flowscript.h)
 DEFAULTS = {
     "FS_STACK_SIZE": 64, "FS_MAX_FRAMES": 16, "FS_QUEUE_SIZE": 16, "FS_MAX_EXTERNS": 64,
     "FS_MAX_GLOBALS": 256, "FS_MAX_TIMERS": 16, "FS_MAX_EVENT_ARGS": 8,
-    "FS_STR_BYTES": 1152, "FS_MAX_PARAMS": 16,
+    "FS_MEM_BYTES": 1152, "FS_MAX_PARAMS": 16,
 }
-SWITCHES = ("FS_NO_FLOAT", "FS_NO_TIME", "FS_NO_STR", "FS_NO_TEXT")   # c/flowscript.h switches
+SWITCHES = ("FS_NO_FLOAT", "FS_NO_TIME", "FS_NO_STR", "FS_NO_TEXT", "FS_NO_JSON")   # c/flowscript.h switches
 # VM code + constants in bytes kept by a Cortex-M4 link (clang -Os, --gc-sections; the host
 # does not call fs_format/fs_parse_*), by the switches that are set.  Measured with
 # c/codesize.py.  Builds with floats also link soft-float and libm routines.  Monitor mode
-# (fs_set_observe_sink, SPEC 10.5) adds about 2.8 KB when the host uses it (codesize.py --observe).
-# Parameter changes (fs_set_params, fs_param_*, SPEC 4.5) add about 1.6 KB when the host
+# (fs_set_observe_sink, SPEC 10.5) adds about 2.9 KB when the host uses it (codesize.py --observe).
+# Parameter changes (fs_set_params, fs_param_*, SPEC 4.5) add about 1.9 KB when the host
 # calls them (codesize.py --params).
 VM_CODE_BYTES = {
-    (): 20956,
-    ('FS_NO_FLOAT',): 18212,
-    ('FS_NO_TIME',): 17466,
-    ('FS_NO_STR',): 18340,
-    ('FS_NO_TEXT',): 17724,
-    ('FS_NO_RECORD',): 17816,
-    ('FS_NO_FLOAT', 'FS_NO_TIME'): 13712,
-    ('FS_NO_FLOAT', 'FS_NO_STR'): 16392,
-    ('FS_NO_FLOAT', 'FS_NO_TEXT'): 16670,
-    ('FS_NO_FLOAT', 'FS_NO_RECORD'): 15402,
-    ('FS_NO_TIME', 'FS_NO_STR'): 15532,
-    ('FS_NO_TIME', 'FS_NO_TEXT'): 15746,
-    ('FS_NO_TIME', 'FS_NO_RECORD'): 14626,
-    ('FS_NO_STR', 'FS_NO_TEXT'): 16312,
-    ('FS_NO_STR', 'FS_NO_RECORD'): 15440,
-    ('FS_NO_TEXT', 'FS_NO_RECORD'): 14594,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR'): 12492,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_TEXT'): 13712,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_RECORD'): 11016,
-    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_TEXT'): 15266,
-    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_RECORD'): 13694,
-    ('FS_NO_FLOAT', 'FS_NO_TEXT', 'FS_NO_RECORD'): 13854,
-    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT'): 14618,
-    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_RECORD'): 12532,
-    ('FS_NO_TIME', 'FS_NO_TEXT', 'FS_NO_RECORD'): 12890,
-    ('FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 13402,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT'): 12492,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_RECORD'): 9894,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_TEXT', 'FS_NO_RECORD'): 11016,
-    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 12564,
-    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 11618,
-    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 9894,
+    (): 34640,
+    ('FS_NO_FLOAT',): 31282,
+    ('FS_NO_TIME',): 31134,
+    ('FS_NO_STR',): 19360,
+    ('FS_NO_TEXT',): 33084,
+    ('FS_NO_JSON',): 23240,
+    ('FS_NO_RECORD',): 31826,
+    ('FS_NO_FLOAT', 'FS_NO_TIME'): 25260,
+    ('FS_NO_FLOAT', 'FS_NO_STR'): 17554,
+    ('FS_NO_FLOAT', 'FS_NO_TEXT'): 29746,
+    ('FS_NO_FLOAT', 'FS_NO_JSON'): 20512,
+    ('FS_NO_FLOAT', 'FS_NO_RECORD'): 28492,
+    ('FS_NO_TIME', 'FS_NO_STR'): 16444,
+    ('FS_NO_TIME', 'FS_NO_TEXT'): 31072,
+    ('FS_NO_TIME', 'FS_NO_JSON'): 19742,
+    ('FS_NO_TIME', 'FS_NO_RECORD'): 28256,
+    ('FS_NO_STR', 'FS_NO_TEXT'): 17318,
+    ('FS_NO_STR', 'FS_NO_JSON'): 19360,
+    ('FS_NO_STR', 'FS_NO_RECORD'): 16392,
+    ('FS_NO_TEXT', 'FS_NO_JSON'): 20020,
+    ('FS_NO_TEXT', 'FS_NO_RECORD'): 30216,
+    ('FS_NO_JSON', 'FS_NO_RECORD'): 20194,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR'): 13384,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_TEXT'): 25260,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_JSON'): 15898,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_RECORD'): 22470,
+    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_TEXT'): 16424,
+    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_JSON'): 17554,
+    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_RECORD'): 14644,
+    ('FS_NO_FLOAT', 'FS_NO_TEXT', 'FS_NO_JSON'): 18964,
+    ('FS_NO_FLOAT', 'FS_NO_TEXT', 'FS_NO_RECORD'): 26970,
+    ('FS_NO_FLOAT', 'FS_NO_JSON', 'FS_NO_RECORD'): 17520,
+    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT'): 15530,
+    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_JSON'): 16444,
+    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_RECORD'): 13352,
+    ('FS_NO_TIME', 'FS_NO_TEXT', 'FS_NO_JSON'): 18020,
+    ('FS_NO_TIME', 'FS_NO_TEXT', 'FS_NO_RECORD'): 28166,
+    ('FS_NO_TIME', 'FS_NO_JSON', 'FS_NO_RECORD'): 16892,
+    ('FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_JSON'): 17318,
+    ('FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 14350,
+    ('FS_NO_STR', 'FS_NO_JSON', 'FS_NO_RECORD'): 16392,
+    ('FS_NO_TEXT', 'FS_NO_JSON', 'FS_NO_RECORD'): 16950,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT'): 13384,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_JSON'): 13384,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_RECORD'): 10880,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_TEXT', 'FS_NO_JSON'): 15898,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_TEXT', 'FS_NO_RECORD'): 22470,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_JSON', 'FS_NO_RECORD'): 13082,
+    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_JSON'): 16424,
+    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 13514,
+    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_JSON', 'FS_NO_RECORD'): 14644,
+    ('FS_NO_FLOAT', 'FS_NO_TEXT', 'FS_NO_JSON', 'FS_NO_RECORD'): 15976,
+    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_JSON'): 15530,
+    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 12438,
+    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_JSON', 'FS_NO_RECORD'): 13352,
+    ('FS_NO_TIME', 'FS_NO_TEXT', 'FS_NO_JSON', 'FS_NO_RECORD'): 15170,
+    ('FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_JSON', 'FS_NO_RECORD'): 14350,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_JSON'): 13384,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_RECORD'): 10880,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_JSON', 'FS_NO_RECORD'): 10880,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_TEXT', 'FS_NO_JSON', 'FS_NO_RECORD'): 13082,
+    ('FS_NO_FLOAT', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_JSON', 'FS_NO_RECORD'): 13514,
+    ('FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_JSON', 'FS_NO_RECORD'): 12438,
+    ('FS_NO_FLOAT', 'FS_NO_TIME', 'FS_NO_STR', 'FS_NO_TEXT', 'FS_NO_JSON', 'FS_NO_RECORD'): 10880,
 }
 
 
@@ -90,6 +122,9 @@ _EFFECT = {
     "LOADG": 1, "STOREG": -1, "LOADL": 1, "STOREL": -1,
     "NEG": 0, "BNOT": 0, "NOT": 0, "BOOL": 0, "TSTART": -1, "TEVERY": -1, "TSTOP": 0,
     "JMP": 0, "JZ": -1, "JNZ": -1,
+    # json: a literal pushes its container, JADD/JPUT fill it; JNEXT pushes the next item
+    "PUSHN": 1, "JARR": 1, "JOBJ": 1, "JADD": -1, "JPUT": -2, "JGET": -1, "JCOPY": 0, "JEQ": -1,
+    "JNEXT": 1,
 }
 for _op in ("ADD", "CONCAT", "SUB", "MUL", "DIV", "MOD", "BAND", "BOR", "BXOR", "SHL", "SHR",
             "EQ", "NE", "LT", "LE", "GT", "GE"):
@@ -119,7 +154,7 @@ def fs_vm_size(cfg, ptr=4):
     csize, calign = cell_layout(cfg)
     qentry, qalign = queue_entry_layout(cfg)
     timer, talign = _layout([u8, u8, (2, 2), i32, (8, 8)])
-    fields = [P, P] + [P] * 11 + [i32, i32] + [u16] * 13 + [u8]         # ..., code_size, image_hash
+    fields = [P, P] + [P] * 11 + [i32, i32] + [u16] * 13 + [u8] * 4     # ..., prog_version, loaded..json
     fields += [(ptr * cfg["FS_MAX_EXTERNS"], ptr), P, P, P, P]      # bound, on_emit/fault/timer/log
     fields += [] if cfg.get("FS_NO_RECORD") else [P, P, P]           # on_record, on_observe, obs_ops
     fields += [] if cfg.get("FS_NO_TIME") else [P]               # clock
@@ -135,7 +170,7 @@ def fs_vm_size(cfg, ptr=4):
                (cfg["FS_MAX_GLOBALS"], 1), (cfg["FS_STACK_SIZE"], 1)]     # gtypes, stypes
     fields += [] if cfg.get("FS_NO_RECORD") else [((cfg["FS_MAX_GLOBALS"] + 7) // 8, 1)]   # obs_dirty
     if not cfg.get("FS_NO_STR"):
-        fields += [i32, (cfg["FS_STR_BYTES"] // 4 * 4, 4)]           # str_top, strmem
+        fields += [i32, (cfg["FS_MEM_BYTES"] // 4 * 4, 4)]           # str_top, strmem
     return _layout(fields)[0]
 
 
@@ -234,6 +269,11 @@ def _local_peak(prog, start, nlocals, results=None):
                 if arg >= len(prog.strings):
                     break
                 d -= template_args(prog.strings[arg])
+            elif name[:4] in ("JSET", "JAPP", "JREM"):     # (variable, number of keys)
+                d -= arg[1] + (0 if name.startswith("JREM") else 1)
+            elif name == "JNEXT":                         # (slot, end): at the end, nothing pushed
+                work.append((arg[1], d))
+                d += 1
             else:
                 d += _EFFECT.get(name, 0)
             peak = max(peak, d)
@@ -419,23 +459,25 @@ def size_report(prog, debug=False, image=None):
         switches.append({"macro": macro, "allowed": not needed, "feature": what})
         if not needed:
             minimum[macro] = 1
-    if makes_strings(prog):
-        why["FS_STR_BYTES"] = "the program makes strings: size for its text"
+    if need & FLAG_JSON:
+        why["FS_MEM_BYTES"] = "the program uses json: size for its largest values"
+    elif makes_strings(prog):
+        why["FS_MEM_BYTES"] = "the program makes strings: size for its text"
     else:
-        minimum["FS_STR_BYTES"] = 4
-        why["FS_STR_BYTES"] = "left out with FS_NO_STR"
+        minimum["FS_MEM_BYTES"] = 4
+        why["FS_MEM_BYTES"] = "left out with FS_NO_STR"
     for k in ("FS_STACK_SIZE", "FS_MAX_FRAMES", "FS_MAX_GLOBALS", "FS_MAX_EXTERNS",
-              "FS_MAX_TIMERS", "FS_MAX_EVENT_ARGS", "FS_STR_BYTES", "FS_MAX_PARAMS"):
+              "FS_MAX_TIMERS", "FS_MAX_EVENT_ARGS", "FS_MEM_BYTES", "FS_MAX_PARAMS"):
         if not (unbounded and k in ("FS_STACK_SIZE", "FS_MAX_FRAMES")):
             shown[k] = minimum[k]
     if minimum.get("FS_NO_STR"):              # no string memory at all: its size does not matter
-        shown["FS_STR_BYTES"] = None
+        shown["FS_MEM_BYTES"] = None
     flags = ["-D%s" % sw["macro"] for sw in switches if sw["allowed"]]
     why["FS_QUEUE_SIZE"] = "depends on how many events the host posts between runs"
     ram = {
         "rows": [{"macro": k, "default": DEFAULTS[k], "minimum": shown[k], "why": why.get(k, "")}
                  for k in ("FS_STACK_SIZE", "FS_MAX_FRAMES", "FS_MAX_GLOBALS", "FS_MAX_EXTERNS",
-                           "FS_MAX_TIMERS", "FS_MAX_EVENT_ARGS", "FS_MAX_PARAMS", "FS_STR_BYTES",
+                           "FS_MAX_TIMERS", "FS_MAX_EVENT_ARGS", "FS_MAX_PARAMS", "FS_MEM_BYTES",
                            "FS_QUEUE_SIZE")],
         "default_bytes": fs_vm_size(DEFAULTS),
         "minimum_bytes": fs_vm_size(minimum),

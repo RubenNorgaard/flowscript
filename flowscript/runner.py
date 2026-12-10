@@ -193,7 +193,11 @@ def run_scenario(prog, scenario_text, out, record=None, observe=None, str_bytes=
             snap[0] = vm.snapshot()
             out("snapshot " + snap[0].hex())
         elif cmd == "restore":
-            vm.restore(snap[0])
+            try:
+                vm.restore(snap[0])
+            except ValueError:
+                out("restore failed")
+                continue
             last_state[0] = vm.state
             out("restored")
         elif cmd == "keyframe":

@@ -302,7 +302,7 @@ class Device:
 
     def status(self):
         """{"run", "board", "image", "program", "slot", "state", "params", "globals", "faults", "stats",
-        "limits"}  (limits: the VM's, e.g. {"str_bytes": 8192}; empty from older firmware).
+        "limits"}  (limits: the VM's, e.g. {"mem_bytes": 8192}; empty from older firmware).
         A value the device had to cut (no heap for it: it ends in "...") is None."""
         self.request("status")
         st = {"params": {}, "globals": [], "faults": [], "stats": {}, "state": None, "image": None,
@@ -321,8 +321,9 @@ class Device:
             elif key == "global":
                 st["globals"].append(_status_value(rest.partition(" ")[2]))
             elif key == "limit":
+                from .hostprofile import LIMIT_ALIASES
                 k, _, v = rest.partition(" ")
-                st["limits"][k] = int(v)
+                st["limits"][LIMIT_ALIASES.get(k, k)] = int(v)     # (older firmware: str_bytes)
             elif key == "fault":
                 c, pc, s = rest.split(" ")
                 st["faults"].append((int(c), int(pc), s))

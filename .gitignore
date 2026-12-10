@@ -10,6 +10,8 @@ c/fsrun-notime-nostr
 c/fsrun-min
 c/fsrun-notext
 c/fsrun-tinystr
+c/fsrun-bigmem
+c/fsrun-nojson
 build/
 dist/
 *.egg-info/

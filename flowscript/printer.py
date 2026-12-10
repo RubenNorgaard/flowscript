@@ -56,10 +56,40 @@ def _mixed(e, child):
             child["op"] in ("and", "xor") and child["op"] != e["op"])
 
 
-def expr_to_str(e):
+WRAP = 80        # a json literal longer than this is written across several lines
+
+
+def expr_to_str(e, lvl=None, rel=0):
+    """Source text of an expression.  lvl (the statement's indentation level): json literals
+    longer than WRAP are written across several lines, one entry per line, indented rel
+    levels deeper than the statement."""
     t = e["type"]
+    if t in ("jarr", "jobj") and lvl is not None:
+        flat = expr_to_str(e)
+        items = e["items"] if t == "jarr" else e["entries"]
+        if len(flat) + len(INDENT) * (lvl + rel) <= WRAP or not items:
+            return flat
+        inner = INDENT * (rel + 1)
+        if t == "jarr":
+            parts = [expr_to_str(x, lvl, rel + 1) for x in items]
+        else:
+            parts = ["%s: %s" % (expr_to_str(en["key"]), expr_to_str(en["value"], lvl, rel + 1)) for en in items]
+        o, c = ("[", "]") if t == "jarr" else ("{", "}")
+        return o + "\n" + ",\n".join(inner + p for p in parts) + "\n" + INDENT * rel + c
     if t == "num":
         return _num_text(e)
+    if t == "null":
+        return "null"
+    if t == "jarr":
+        return "[" + ", ".join(expr_to_str(x) for x in e["items"]) + "]"
+    if t == "jobj":
+        return "{" + ", ".join("%s: %s" % (expr_to_str(en["key"]), expr_to_str(en["value"]))
+                               for en in e["entries"]) + "}"
+    if t == "index":
+        o = expr_to_str(e["obj"])
+        if prec(e["obj"]) < ATOM_LEVEL:
+            o = "(" + o + ")"
+        return "%s[%s]" % (o, expr_to_str(e["key"]))
     if t == "bool":
         return "true" if e["value"] else "false"
     if t == "str":
@@ -96,8 +126,9 @@ class Printer:
         self.cur = None
 
     def emit(self, depth, text):
-        self.lines.append(INDENT * depth + text if text else "")
-        self.tags.append(self.cur)
+        for i, ln in enumerate(text.split("\n") if text else [""]):   # (a json literal: several lines)
+            self.lines.append(INDENT * depth + ln if ln else "")
+            self.tags.append(self.cur if i == 0 else None)
 
     def blank(self):
         if self.lines and self.lines[-1] != "":
@@ -121,9 +152,9 @@ class Printer:
         return (" -> " + it["returns"]) if it.get("returns") else ""
 
     @staticmethod
-    def decl(it):
+    def decl(it, d=0):
         v = it.get("value")
-        return "%s %s%s" % (it.get("vtype") or "int", it["name"], (" = " + expr_to_str(v)) if v is not None else "")
+        return "%s %s%s" % (it.get("vtype") or "int", it["name"], (" = " + expr_to_str(v, d)) if v is not None else "")
 
     def program(self, prog):
         for c in prog.get("pre") or []:
@@ -162,7 +193,7 @@ class Printer:
         elif t == "const":
             self.emit(d, "const %s = %s" % (it["name"], expr_to_str(it["value"])))
         elif t == "var":
-            self.emit(d, self.decl(it))
+            self.emit(d, self.decl(it, d))
         elif t == "param":
             rng = (" in %s..%s" % (expr_to_str(it["lo"]), expr_to_str(it["hi"]))) if it.get("lo") is not None else ""
             self.emit(d, "param %s %s = %s%s" % (it["vtype"], it["name"], expr_to_str(it["value"]), rng))
@@ -207,13 +238,19 @@ class Printer:
             return
         self.note(d, s)
         if t == "assign":
-            self.emit(d, "%s = %s" % (s["target"], expr_to_str(s["value"])))
+            self.emit(d, "%s = %s" % (s["target"], expr_to_str(s["value"], d)))
+        elif t == "jset":
+            self.emit(d, "%s%s = %s" % (s["target"], "".join("[%s]" % expr_to_str(k) for k in s["keys"]),
+                                        expr_to_str(s["value"], d)))
+        elif t == "for":
+            self.emit(d, "for %s in %s:" % (s["var"], expr_to_str(s["iter"])))
+            self.block(d + 1, s.get("body", []))
         elif t == "log":
             self.emit(d, "%s %s" % (s["level"], _quote(s["text"])))
         elif t == "massign":
             self.emit(d, "%s = %s" % (", ".join(s["targets"]), expr_to_str(s["value"])))
         elif t == "local":
-            self.emit(d, self.decl(s))
+            self.emit(d, self.decl(s, d))
         elif t == "call":
             self.emit(d, expr_to_str(s))
         elif t == "if":

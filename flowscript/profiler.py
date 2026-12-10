@@ -122,7 +122,7 @@ def _walk(stmts, fn):
             for b in s["branches"]:
                 _walk(b["body"], fn)
             _walk(s.get("else_body"), fn)
-        elif s["type"] == "while":
+        elif s["type"] in ("while", "for"):
             _walk(s["body"], fn)
 
 

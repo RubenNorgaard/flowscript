@@ -328,7 +328,7 @@ static void req_status(fsdev *d)
     char line[96];
     outf(d, "#FR = run %s\n", !d->loaded ? "none" : d->running ? "running" : "stopped");
     outf(d, "#FR = board %s\n", d->port->board ? d->port->board : "-");
-    outf(d, "#FR = limit str_bytes %lu\n", (unsigned long)FS_STR_BYTES);
+    outf(d, "#FR = limit mem_bytes %lu\n", (unsigned long)FS_MEM_BYTES);
     if (!d->loaded) {
         out(d, "#FR ok\n");
         return;
@@ -349,7 +349,7 @@ static void req_status(fsdev *d)
     for (i = 0; i < d->n_faults; i++)
         outf(d, "#FR = fault %d %d %s\n", d->faults[i].code, d->faults[i].pc,
              d->faults[i].state >= 0 ? fs_state_name(&d->vm, d->faults[i].state) : "-");
-    outf(d, "#FR = stat strings %d\n#FR = stat str_bytes_used %ld\n",
+    outf(d, "#FR = stat strings %d\n#FR = stat mem_bytes_used %ld\n",
          fs_strings_in_use(&d->vm), fs_str_bytes_used(&d->vm));
     outf(d, "#FR = stat faults %lu\n#FR ok\n", (unsigned long)d->vm.faults);
 }

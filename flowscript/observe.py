@@ -23,12 +23,13 @@ from .record import Reader, frame, varint, zigzag, enc_value, dec_value
 
 __all__ = ["Monitor", "MonitorError", "OBS_TAGS", "is_observation"]
 
-OBS_VERSION = 2          # 2: bool values (type 5); a refused call result is 6 (it was 5)
+OBS_VERSION = 3          # 2: bool values (type 5); a refused call result is 6 (it was 5)
+                         # 3: json values (type 6): written only for programs that use json
 OSTART, OKEYFRAME, OSTATE, OGLOBALS, OHANDLER, OLOG, OEMIT, OCALL, OFAULT = range(16, 25)
 OBS_TAGS = {OSTART: "start", OKEYFRAME: "keyframe", OSTATE: "state", OGLOBALS: "globals",
             OHANDLER: "handler", OLOG: "log", OEMIT: "emit", OCALL: "call", OFAULT: "fault"}
 RESULT_NONE, RESULT_REFUSED = 4, 6      # an OCALL's result byte besides the type codes
-VALUE_TYPES = (INT, FLOAT, STR, TIME, BOOL)
+VALUE_TYPES = (INT, FLOAT, STR, TIME, BOOL, V.JSON)
 
 
 def text(b):
@@ -44,8 +45,8 @@ def tagged(v):
 def same(a, b):
     """Is a global's new value the old one?  Floats bit for bit, strings byte for byte."""
     ta, tb = V.type_of(a), V.type_of(b)
-    if ta != tb:
-        return False
+    if ta != tb or ta == V.JSON and a is not None:
+        return False             # (a container may have changed in place)
     if ta == FLOAT:
         return struct.pack("<d", a) == struct.pack("<d", b)
     if ta == STR:
@@ -78,11 +79,13 @@ class Observer:
     def header(self):
         vm, p = self.vm, self.vm.prog
         name = p.name if getattr(p, "name", None) else ""
-        out = bytes([OBS_VERSION]) + text(name) + varint(p.version & 0xFFFF)
+        from .bytecode import features, FLAG_JSON
+        json = getattr(p, "format", 6) >= 7 and bool(features(p) & FLAG_JSON)    # (a format-7 image)
+        out = bytes([3 if json else 2]) + text(name) + varint(p.version & 0xFFFF)
         out += struct.pack("<I", vm.image_hash) + varint(len(vm.globals))
-        out += bytes(V.type_of(g) for g in vm.globals)
+        out += bytes(vm.gdecl)
         out += text(p.states[vm.state] if vm.state is not None else "")
-        return out + b"".join(enc_value(V.type_of(g), g) for g in vm.globals)
+        return out + b"".join(enc_value(t, g) for t, g in zip(vm.gdecl, vm.globals))
 
     def start(self):
         self.dirty.clear()
@@ -102,7 +105,7 @@ class Observer:
             idx = sorted(self.dirty)
             self.dirty.clear()
             self.emit(OGLOBALS, varint(len(idx)) +
-                      b"".join(varint(i) + enc_value(V.type_of(g[i]), g[i]) for i in idx))
+                      b"".join(varint(i) + enc_value(self.vm.gdecl[i], g[i]) for i in idx))
 
     def state(self):
         self.flush()
@@ -272,7 +275,8 @@ class Monitor:
                 elif rt == self.refused_code:
                     code = r.varint()
                     result = Refused(code, Str(_text(r)) if r.pos < len(payload) else None)
-                elif rt in VALUE_TYPES and (rt != BOOL or self.stream_version >= 2):
+                elif rt in VALUE_TYPES and (rt != BOOL or self.stream_version >= 2) and \
+                        (rt != V.JSON or self.stream_version >= 3):
                     result = _value(rt, r)
                 else:
                     raise MonitorError("bad call result type %d" % rt)

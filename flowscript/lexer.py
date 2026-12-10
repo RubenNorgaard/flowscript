@@ -2,18 +2,18 @@
 
 KEYWORDS = {
     "flow", "version", "extern", "event", "timer", "const", "func", "on",
-    "int", "float", "str", "time", "bool",
+    "int", "float", "str", "time", "bool", "json", "null", "for",
     "state", "initial", "any_state", "pass", "if", "elif", "else", "while", "goto_state", "raise_event", "start", "every",
     "stop", "return", "and", "or", "xor", "not", "true", "false",
 }
 
-TYPE_KEYWORDS = ("int", "float", "str", "time", "bool")
+TYPE_KEYWORDS = ("int", "float", "str", "time", "bool", "json")
 
 TIME_UNITS = {"ms": 1, "s": 1000, "min": 60000, "h": 3600000}
 
 # longest first
 OPERATORS = ["->", "..", "<<", ">>", "==", "!=", "<=", ">=", "+", "-", "*", "/", "%", "&", "|",
-             "^", "~", "<", ">", "=", "(", ")", ",", ":"]
+             "^", "~", "<", ">", "=", "(", ")", ",", ":", "[", "]", "{", "}"]
 
 
 class FlowError(Exception):
@@ -58,6 +58,7 @@ def _raw_tokens(src):
     line = 1
     col = 1
     n = len(src)
+    nest = 0          # open ( [ {: a line break inside them does not end the statement
 
     def add(kind, value, l, c, text=None):
         toks.append(Token(kind, value, l, c, text))
@@ -73,7 +74,8 @@ def _raw_tokens(src):
                     raise FlowError("tab used for indentation; indent with spaces", line, 1)
                 indents[line] = j - i
         if ch == "\n":
-            add("NEWLINE", None, line, col)
+            if not nest:
+                add("NEWLINE", None, line, col)
             i += 1
             line += 1
             col = 1
@@ -89,7 +91,8 @@ def _raw_tokens(src):
             text = src[i + 1:j]
             if text.startswith(" "):
                 text = text[1:]
-            add("COMMENT", text.rstrip(), line, col)
+            if not nest:                  # (a comment inside brackets is dropped)
+                add("COMMENT", text.rstrip(), line, col)
             col += j - i
             i = j
             continue
@@ -184,6 +187,10 @@ def _raw_tokens(src):
             continue
         for op in OPERATORS:
             if src.startswith(op, i):
+                if op in ("(", "[", "{"):
+                    nest += 1
+                elif op in (")", "]", "}"):
+                    nest = max(0, nest - 1)
                 add("OP", op, line, col)
                 i += len(op)
                 col += len(op)

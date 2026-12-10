@@ -22,7 +22,7 @@ fsd: fsd.c fs_text.c fs_text.h flowscript.c flowscript.h
 # the device runtime on a desktop (fsdev.c with the "sim" board): tests, trying scripts
 # the "sim" board: the ESP32 boards' limits (flowscript/boards/esp32_devkit.fsh @limits)
 fsdev-sim: fsdev_sim.c fsdev.c fsdev.h fsble.c fsble.h fswifi.c fswifi.h fs_text.c fs_text.h flowscript.c flowscript.h
-	$(CC) $(ASANFLAGS) -DFS_STR_BYTES=8192 -Werror -o $@ fsdev_sim.c fsdev.c fsble.c fswifi.c fs_text.c flowscript.c -lm
+	$(CC) $(ASANFLAGS) -DFS_MEM_BYTES=8192 -Werror -o $@ fsdev_sim.c fsdev.c fsble.c fswifi.c fs_text.c flowscript.c -lm
 
 fsd-asan: fsd.c fs_text.c fs_text.h flowscript.c flowscript.h
 	$(CC) $(ASANFLAGS) $(FSD_FLAGS) -Werror -o $@ fsd.c fs_text.c flowscript.c -lm
@@ -49,21 +49,28 @@ fsrun-notext: fsrun.c flowscript.c flowscript.h
 fsrun-min: fsrun.c flowscript.c flowscript.h
 	$(CC) $(ASANFLAGS) -DFS_NO_FLOAT -DFS_NO_TIME -DFS_NO_STR -DFS_NO_TEXT -Werror -o $@ fsrun.c flowscript.c
 
-# A small string memory: the collector runs often (conformance: against flowscript run --str-bytes)
+# A small memory: the collector runs often (conformance: against flowscript run --mem-bytes)
 fsrun-tinystr: fsrun.c flowscript.c flowscript.h
-	$(CC) $(ASANFLAGS) -DFS_STR_BYTES=256 -Werror -o $@ fsrun.c flowscript.c -lm
+	$(CC) $(ASANFLAGS) -DFS_MEM_BYTES=256 -Werror -o $@ fsrun.c flowscript.c -lm
 
-VARIANTS = fsrun-nofloat fsrun-notime-nostr fsrun-notext fsrun-min fsrun-tinystr
+# A large memory: json programs get past out-of-memory (conformance: --mem-bytes 16384)
+fsrun-bigmem: fsrun.c flowscript.c flowscript.h
+	$(CC) $(ASANFLAGS) -DFS_MEM_BYTES=16384 -Werror -o $@ fsrun.c flowscript.c -lm
+
+fsrun-nojson: fsrun.c flowscript.c flowscript.h
+	$(CC) $(ASANFLAGS) -DFS_NO_JSON -Werror -o $@ fsrun.c flowscript.c -lm
+
+VARIANTS = fsrun-nofloat fsrun-notime-nostr fsrun-notext fsrun-min fsrun-tinystr fsrun-bigmem fsrun-nojson
 
 # every combination of the switches must compile without warnings
 switches:
 	@for a in "" -DFS_NO_FLOAT; do for b in "" -DFS_NO_TIME; do for c in "" -DFS_NO_STR; do \
-	 for d in "" -DFS_NO_TEXT; do for e in "" -DFS_NO_RECORD; do f="$$a $$b $$c $$d $$e"; \
+	 for d in "" -DFS_NO_TEXT; do for e in "" -DFS_NO_RECORD; do for g in "" -DFS_NO_JSON; do f="$$a $$b $$c $$d $$e $$g"; \
 	  $(CC) -std=c99 -Wall -Wextra -pedantic -Werror -O2 -ffp-contract=off $$f -c -o /dev/null flowscript.c || exit 1; \
 	  $(CC) -std=c99 -Wall -Wextra -pedantic -Werror -O2 -ffp-contract=off $$f -c -o /dev/null fsrun.c || exit 1; \
-	done; done; done; done; done; \
+	done; done; done; done; done; done; \
 	$(CC) -std=c2x -Wall -Wextra -pedantic -Werror -O2 -ffp-contract=off -c -o /dev/null flowscript.c && \
-	echo "switches: all 32 combinations compile (C99), and the VM compiles as C23"
+	echo "switches: all 64 combinations compile (C99), and the VM compiles as C23"
 
 flowscript.o: flowscript.c flowscript.h
 	$(CC) -std=c99 -Wall -Wextra -pedantic -Werror -Os -ffp-contract=off -c -o $@ flowscript.c
@@ -77,14 +84,17 @@ test_api: test_api.c flowscript.c flowscript.h
 test: fsrun fsrun-asan test_api switches $(VARIANTS)
 	cd .. && $(PYTHON) -m flowscript compile tests/api/api.fs -o c/test_api.fsb > /dev/null
 	cd .. && $(PYTHON) -m flowscript compile tests/api/params.fs -o c/test_params.fsb > /dev/null
-	./test_api test_api.fsb test_params.fsb
+	cd .. && $(PYTHON) -m flowscript compile tests/api/json.fs -o c/test_json.fsb > /dev/null
+	./test_api test_api.fsb test_params.fsb test_json.fsb
 	cd .. && $(PYTHON) tests/conformance.py
 
-fuzz: fsrun-asan
+fuzz: fsrun-asan fsrun-bigmem
 	cd .. && $(PYTHON) tests/fuzz_c.py
+	cd .. && $(PYTHON) tests/fuzz_json.py
+	cd .. && $(PYTHON) tests/fuzz_json.py -n 5 --runner fsrun-asan
 
 clean:
-	rm -f fsrun fsrun-asan test_api test_api.fsb test_params.fsb flowscript.o $(VARIANTS)
+	rm -f fsrun fsrun-asan test_api test_api.fsb test_params.fsb test_json.fsb flowscript.o $(VARIANTS)
 	rm -rf *.dSYM
 
 .PHONY: all asan size test fuzz clean switches

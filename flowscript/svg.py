@@ -329,6 +329,9 @@ class _Chart:
         E = expr_to_str
         if t == "assign":
             return self.node(s, "proc", "%s = %s" % (s["target"], E(s["value"])))
+        if t == "jset":
+            return self.node(s, "proc", "%s%s = %s" % (s["target"], "".join("[%s]" % E(k) for k in s["keys"]),
+                                                     E(s["value"])))
         if t == "log":
             from .printer import _quote
             return self.node(s, "io", "%s %s" % (s["level"], _quote(s["text"])), cls="log lv-" + s["level"])
@@ -340,7 +343,9 @@ class _Chart:
             return self.node(s, "proc", "%s %s%s" % (s.get("vtype") or "int", s["name"],
                                                      " = " + E(s["value"]) if s.get("value") else ""))
         if t == "call":
-            return self.node(s, "sub" if s["name"] in self.funcs else "io", E(s))
+            kind = ("sub" if s["name"] in self.funcs else
+                    "proc" if s["name"] in ("append", "remove") else "io")   # json: changes a variable
+            return self.node(s, kind, E(s))
         if t == "goto":
             return self.node(s, "goto", "⇒ " + s["state"], term=True, min_w=80)
         if t == "return":
@@ -363,6 +368,9 @@ class _Chart:
             return self.decision(s, 0)
         if t == "while":
             return self.while_(s)
+        if t == "for":                       # a loop like while: its diamond says what it goes over
+            return self.while_(dict(s, cond={"id": s["id"], "type": "name", "line": s.get("line", 0),
+                                             "name": "for %s in %s" % (s["var"], E(s["iter"]))}))
         return self.node(s, "proc", "? " + t)
 
     def diamond_info(self, cond):
@@ -626,7 +634,7 @@ class _Chart:
                     for b in s["branches"]:
                         gotos(b["body"], acc)
                     gotos(s.get("else_body"), acc)
-                if s["type"] == "while":
+                if s["type"] in ("while", "for"):
                     gotos(s["body"], acc)
             return acc
 

@@ -21,7 +21,7 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SWITCHES = ["FS_NO_FLOAT", "FS_NO_TIME", "FS_NO_STR", "FS_NO_TEXT", "FS_NO_RECORD"]
+SWITCHES = ["FS_NO_FLOAT", "FS_NO_TIME", "FS_NO_STR", "FS_NO_TEXT", "FS_NO_JSON", "FS_NO_RECORD"]
 # host conveniences a device need not link: text helpers, and snapshots unless it uses them
 HOST_TEXT = {"fs_format", "fs_parse_float", "fs_parse_time", "fs_format_log"}
 SNAPSHOTS = {"fs_snapshot", "fs_restore", "fs_record_keyframe"}

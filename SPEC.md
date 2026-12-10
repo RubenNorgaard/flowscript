@@ -1,4 +1,4 @@
-# FlowScript — Language & Bytecode Specification (v7)
+# FlowScript — Language & Bytecode Specification (v8)
 
 FlowScript is a small, event-driven scripting language for describing the *internal
 flow* of a larger system. The host system (firmware written in C, a Python service, …)
@@ -7,16 +7,16 @@ compiled to compact bytecode and downloaded to the device.
 
 Design goals, in priority order:
 
-1. **Fast to learn** – a small set of keywords, five value types, no memory management.
-2. **Fast to execute** – stack VM, 1-byte opcodes, no heap: strings live in a fixed
-   block of string memory inside the VM.
+1. **Fast to learn** – a small set of keywords, six value types, no memory management.
+2. **Fast to execute** – stack VM, 1-byte opcodes, no `malloc`: strings and json values
+   live in a fixed block of memory inside the VM.
 3. **Fast to visualize** – every statement is exactly one flowchart node, every
    condition is a tree of logic gates. Script ⇄ flowchart is a lossless round trip.
 4. **Easy to embed** – the C VM is a single `.c/.h` pair, no `malloc`, no libc beyond
    `<stdint.h>`/`<string.h>`/`<math.h>`, fixed-size tables configurable by macros.
 
-Non-goals: it is *not* a general-purpose language. There are no arrays, no heap, no
-closures and no blocking calls.
+Non-goals: it is *not* a general-purpose language. There are no classes or user-defined
+types (a `json` value groups data), no pointers, no closures and no blocking calls.
 
 v2 added the types `float`, `str` and `time` to v1's single int type; variables are
 declared with their type (`int x = 0`) instead of `var`. v3 made it a strict state
@@ -44,6 +44,12 @@ v7 (0.14) replaces the string slots (`FS_STR_SLOTS` strings of at most `FS_STR_L
 with one **string memory** of `FS_STR_BYTES` (7.1): a run-time string can be any length,
 and there can be any number of them, as long as the strings in use fit. A host profile
 declares the memory its host has (`@limits`, section 11). The image format is unchanged.
+v8 (0.15) adds the type **`json`** (3.3): null, bools, numbers, strings, arrays and objects,
+with literals, reading by key and index, path assignment, `append`/`remove`, `for` loops,
+deep equality, `json_text` and `json_parse`. json values are copied like other values and
+share the VM's memory with strings, now named `FS_MEM_BYTES` (`FS_STR_BYTES` still works;
+7.1). Images that use json are format 7 (8); the others stay format 6, so older VMs still
+run them.
 
 ---
 
@@ -92,7 +98,7 @@ state driving:
 
 * Source is UTF-8, line oriented. A statement ends at the end of the line.
 * **Blocks are defined by indentation**, as in Python. A block header (`func`, `on`,
-  `state`, `if`, `elif`, `else`, `while`) ends with `:` and is followed by one or more
+  `state`, `if`, `elif`, `else`, `while`, `for`) ends with `:` and is followed by one or more
   lines indented deeper than the header. The block ends at the first line that is
   indented less. Any indentation width works as long as it is consistent within a
   block; the formatter writes 2 spaces per level. **Tabs in indentation are an error**
@@ -113,21 +119,25 @@ state driving:
 * Floats: `1.5`, `0.25`, `2.0e-3`, `1e6` (a digit before the point; no time units).
 * `true` and `false` are the two `bool` values.
 * String literals `"..."` (with `\n \t \" \\` escapes) are `str` values.
+* `null`, `[` `]`, `{` `}` and `:` write json literals (3.3); `[...]` after a value reads
+  an entry. Between brackets a statement continues on the next line: newlines and
+  comments there are ignored.
 * `->` introduces a return type.
 
-Keywords: `flow version extern event timer const int float bool str time func on state initial
-pass if elif else while goto_state raise_event start every stop return and or xor not true false`.
+Keywords: `flow version extern event timer const int float bool str time json func on state initial
+pass if elif else while for goto_state raise_event start every stop return and or xor not true false
+null`.
 `param` and `require` are declarations only at the start of a top-level line, and `in`
 only after a parameter's default (4.5); elsewhere the three words stay usable as names
 (an existing `extern param(str name) -> float` still compiles). `..` separates the bounds
-of a parameter's range (`in 1..3600`); a number directly before it ends there (`1..3600`
-is `1`, `..`, `3600`).
-`int`, `float`, `str` and `time` also name the conversion functions (`float(n)`); there is
-no `bool()` (compare instead: `n != 0`).
+of a parameter's range (`in 1..3600`) and in `for x in j:`; a number directly before `..`
+ends there (`1..3600` is `1`, `..`, `3600`).
+`int`, `float`, `str`, `time` and `json` also name the conversion functions (`float(n)`);
+`bool()` converts only a json (compare instead: `n != 0`).
 
 ## 3. Values
 
-Every value has one of five types, known at compile time:
+Every value has one of six types, known at compile time:
 
 | Type | Values | Literals |
 |---|---|---|
@@ -136,6 +146,7 @@ Every value has one of five types, known at compile time:
 | `float` | IEEE 754 double | `2.5`, `1e-3` |
 | `str` | immutable byte string (UTF-8 by convention), up to 65535 bytes | `"text"` |
 | `time` | instant in UTC: milliseconds since 1970-01-01T00:00:00Z (int64), proleptic Gregorian calendar | `time(2026, 11, 1)`, `time("2026-11-01T12:00:00Z")` |
+| `json` | null, bool, number, string, array or object (3.3) | `null`, `[1, "a"]`, `{"k": 2.5}` |
 
 * bool: comparisons and `and`/`or`/`xor`/`not` give a bool, and a condition (`if`,
   `while`, `require`, the operands of `and`/`or`/`xor`/`not`) must be one: write
@@ -149,12 +160,12 @@ Every value has one of five types, known at compile time:
   and comparisons, assignments, arguments, return values). Nothing else is implicit:
   `int(x)` truncates a float toward zero (fault 13 if out of range or nan).
 * str: `+` joins, `== != < <= > >=` compare bytewise. Strings created at run time share
-  the VM's string memory (`FS_STR_BYTES`); see 7.1.
+  the VM's memory (`FS_MEM_BYTES`); see 7.1.
 * time: `time + int`, `int + time` and `time - int` (milliseconds) give a time;
   `time - time` gives the difference in ms as an int, saturated to the int range (about
   ±24.8 days; use `float(t2) - float(t1)` seconds for longer spans). Times compare.
-* Every type has a zero value — `0`, `0.0`, `false`, `""`, `time(1970, 1, 1)` — used for variables
-  declared without a value, missing event arguments and stubbed externs.
+* Every type has a zero value — `0`, `0.0`, `false`, `""`, `time(1970, 1, 1)`, `null` — used for
+  variables declared without a value, missing event arguments and stubbed externs.
 
 ### 3.1 Text
 
@@ -188,6 +199,7 @@ digits). Anything else faults with 13.
 | `date(t)` | `t` at 00:00 UTC of its day |
 | `year(t)` `month(t)` `day(t)` `hour(t)` `minute(t)` `second(t)` `millisecond(t)` `weekday(t)` | ints; weekday 0 = Monday |
 | `len(s)` | bytes |
+| `json(x)`, `has` `get` `keys` `kind` `json_text` `json_parse`, `len(j)`, `int(j)` `float(j)` `str(j)` `bool(j)` | json (3.3) |
 | `substr(s, start, count)` | bytes `start..start+count`, clamped to the string |
 | `find(s, sub)` | first byte index of `sub`, or -1 |
 | `abs(x)`, `min(a, b)`, `max(a, b)` | int or float (an int argument is promoted if the other is float) |
@@ -197,6 +209,105 @@ A program's own `func` or `extern` with one of these names takes precedence. The
 transcendental functions (`sqrt` excepted, which is exact) come from the platform's C
 library, so their last bit may differ between platforms (never between the two VMs on
 the same machine).
+
+### 3.3 json
+
+A `json` holds structured data: **null**, a **bool**, a **number** (int or float), a
+**string**, an **array** of json values or an **object** (str keys to json values, in the
+order the keys were added). It is the one dynamic type: what it holds is known only at
+run time (`kind(j)`).
+
+```flowscript
+json r = {"device": name, "temp": t, "tags": ["garden", 3, true, null], "meta": {}}
+r["meta"]["owner"] = "ann"          # missing objects on the way are created
+append(r["tags"], 4)
+for tag in r["tags"]:
+  info "tag {tag}"
+float temp = float(r["temp"])
+```
+
+**Literals.** `null`, `[a, b, ...]` and `{"key": value, ...}` (keys are strs, constant or
+not; a constant key given twice is an error). Inside `[...]` and `{...}` a literal may
+span several lines. A json global or state variable starts with a constant literal (or
+`null`); a json declared without a value is `null`.
+
+**Into json.** An int, float, str or bool becomes a json implicitly: in a literal, when
+stored into a json variable or path, as a json argument, and when compared with a json.
+`json(x)` writes it out. A `time` does not convert (`str(t)` does).
+
+**Out of json** it is always explicit, and the wrong kind is fault 13 (`null` included):
+
+| Call | Takes | Gives |
+|---|---|---|
+| `int(j)` | a number | an int (a float truncates toward zero; out of range or nan: fault 13) |
+| `float(j)` | a number | a float |
+| `str(j)` | a string | its text (`json_text(j)` gives any json as text) |
+| `bool(j)` | a bool | the bool |
+
+**Reading.** `j[key]` (str) on an object and `j[i]` (int) on an array give a json. A
+missing key, an index out of range (negative included) and indexing anything that is not
+a container give `null`, and indexing `null` gives `null`, so `w["a"]["b"]["c"]` is safe
+when parts are missing.
+
+**Writing.** A path assignment `v[k1]...[kn] = expr` changes the variable `v` (a global, a
+state variable or a local) in place:
+
+* If `v` is `null` it becomes `{}` (or `[]` for `append`).
+* Along the path, a missing object key or a `null` entry becomes `{}` (`[]` for the last
+  container of an `append`).
+* The last key replaces an object's entry or adds it at the end; on an array it replaces
+  the entry at an index below its length.
+* Fault 13: an int key on an object or a str key on an array, a path through a scalar, an
+  array index at or past its length, or a missing entry under an int key. Arrays grow only
+  with `append`.
+
+`append(path, v)` adds `v` at the end of the array the path names. `remove(path, key)`
+removes an object's key or an array's entry (the entries after it move down); removing
+what isn't there does nothing. Both are statements and take a variable or a path into one.
+
+**Built-ins.**
+
+| Function | Result |
+|---|---|
+| `len(j)` | entries of an array or object, bytes of a string, 0 otherwise |
+| `kind(j)` | `"null"`, `"bool"`, `"number"`, `"string"`, `"array"` or `"object"` |
+| `has(j, key)` | `true` if `j` is an object with that key |
+| `get(j, key, default)` | `j[key]`, or `default` where that gives `null` |
+| `keys(j)` | an array of an object's keys (`[]` for anything else) |
+| `json_text(j)` | its canonical text (below) as a str |
+| `json_parse(s)` | the json the text `s` holds (RFC 8259; anything else is fault 13) |
+
+**Loops.** `for x in j:` runs its body once for each entry of an array (`x` is the entry)
+or each key of an object (`x` is the key, a json string), in order; over anything else it
+runs zero times. It goes over `j` as it was when the loop began, whatever the body
+changes. `x` is a new name, a json, visible only in the loop; a later loop may use the name
+again. Like `while`, it is one loop node and counts against the instruction budget.
+
+**Equality.** `==` and `!=` compare deeply: the same kind and value; an int and a float by
+value (`1 == 1.0`); objects with the same keys and values in any order. Comparing a json
+with an int, float, str or bool compares with that value as a json. There is no `<` and no
+arithmetic: convert first (`int(j) + 1`).
+
+**Values, not references.** Storing a json (`b = a`, an argument, a return value, a path
+assignment, `append`) stores a copy, so changing `b` never changes `a`. Reading and
+passing to built-ins don't copy. Copies take memory (7.1); the compiler leaves out the
+ones nothing could tell apart, such as storing a literal or the result of a call.
+
+**Nesting.** A json value is at most `FS_JSON_DEPTH` (16) containers deep. Making a deeper
+one (a store, `append`, a literal, `json_parse`) is fault 14.
+
+**Canonical text** (`json_text`, traces, snapshots, recordings): compact, no spaces; keys in
+their order; an int as an int and a float as in 3.1 (`2.5`, `100.0`, `1e+20`; nan and inf as
+`null`); strings with `\"` `\\` `\n` `\r` `\t` `\b` `\f`, other bytes below 0x20 as `\u00XX`,
+everything else as is. Traces and the debugger show it with bytes 0x80 and above as `\xNN`,
+as they show strs. `json_parse` turns a number into an int if it is written without `.` or
+an exponent and fits the int range, else into a float; `\uXXXX` escapes become UTF-8 (a
+surrogate pair as one character, a lone surrogate is fault 13); a key given twice keeps
+the last value at the first key's place.
+
+**Where json is not allowed** (compile errors): as a parameter, in extern and event
+signatures (planned), as a condition (`if j:`; compare instead), with `+` and the other
+operators.
 
 ## 4. Program structure (top level)
 
@@ -424,6 +535,8 @@ base frame returns 0.
 | `name(args)` (func) | **Predefined process** (double-sided rectangle) |
 | `if c:` … `elif c:` … `else:` … | **Decision** diamond (condition drawn as logic gates) |
 | `while c:` … | **Loop** diamond with back edge |
+| `for x in j:` … | **Loop** diamond with back edge (3.3) |
+| `j[k]… = expr` | **Process** rectangle (path assignment, 3.3) |
 | `goto_state STATE` | **Transition** connector (circle) – ends the handler |
 | `raise_event EVENT[(args)]` | **Signal** (flag / pentagon) |
 | `debug`/`info`/`warning`/`error` `"text {expr}"` | **I/O** parallelogram (outlined by level) |
@@ -457,8 +570,10 @@ Notes:
   its type's zero value, so one declared in a branch that did not run still holds a
   value of its type.
 * `start T ms`: `ms` is an int.
-* `while` loops are allowed; every handler run has an **instruction budget**
+* `while` and `for` loops are allowed; every handler run has an **instruction budget**
   (default 10 000) that faults runaway loops.
+* `append(path, v)` and `remove(path, key)` (3.3) change a variable, so they are drawn as
+  a **Process** rectangle.
 
 ### 5.1 Log statements
 
@@ -494,7 +609,7 @@ Precedence, lowest first:
 | 2 | `xor` | XOR gate |
 | 3 | `and` | AND gate |
 | 4 | `not` (prefix) | NOT gate |
-| 5 | `== != < <= > >=` (non-associative) | compare leaf |
+| 5 | `== != < <= > >=` (non-associative; json: `==` `!=` only) | compare leaf |
 | 6 | `\|` | |
 | 7 | `^` | |
 | 8 | `&` | |
@@ -502,7 +617,7 @@ Precedence, lowest first:
 | 10 | `+ -` (`+` also joins strings) | |
 | 11 | `* / %` | |
 | 12 | unary `-` `~` | |
-| 13 | literals, names, calls, `( … )` | |
+| 13 | literals (`null`, `[…]`, `{…}` too), names, calls, `( … )`, `x[key]` | |
 
 `and` / `or` short-circuit. `not`, `and`, `or`, `xor` take and give bools; the comparisons
 give bools. Arithmetic and bitwise operators do not take bools.
@@ -598,11 +713,12 @@ queue-full fault raised outside a handler (host `post`/`tick`) and for fault 9.
 | unbound extern | 8 |
 | dispatch chain limit (script never idle) | 9 |
 | type mismatch (bad bytecode, or an extern returned / host posted the wrong type) | 10 |
-| out of string memory: the strings in use leave no room for a new one | 11 |
-| a string that can never fit: longer than 65535 bytes, or bigger than all of string memory | 12 |
-| invalid value (`int("x")`, `int(nan)`, `time(2026, 2, 30)`, …) | 13 |
+| out of memory: the strings and json values in use leave no room for a new one | 11 |
+| a value that can never fit: a string longer than 65535 bytes, or one value bigger than all of memory | 12 |
+| invalid value (`int("x")`, `int(nan)`, `time(2026, 2, 30)`, a bad json path or text, …) | 13 |
+| json nested deeper than `FS_JSON_DEPTH` | 14 |
 
-### 7.1 Values in the VM and strings
+### 7.1 Values in the VM, strings and json
 
 Every stack slot, global and event argument holds a typed value (a type tag plus 8
 bytes). The VM checks the tags it depends on: conditions must be bools (in a format-5
@@ -616,29 +732,51 @@ Compiled code never mismatches; the checks keep a corrupt image or a wrong host 
 from being misread.
 
 Strings created at run time (`+`, `str()`, `substr()`, extern results, host event
-arguments, parameter values) share the VM's **string memory** of `FS_STR_BYTES` bytes, a
-build option of the host (default 1152, what 16 strings of 64 bytes took before v7; a host
-profile declares its own, section 11). String constants live in the image and take none.
-A string of n bytes **costs** `4 + 4·⌈(n+1)/4⌉` bytes: a 4-byte header, the bytes and a
-NUL, rounded up to 4. The empty string costs nothing.
+arguments, parameter values) and json arrays and objects share the VM's **memory** of
+`FS_MEM_BYTES` bytes, a build option of the host (default 1152, what 16 strings of 64 bytes
+took before v7; at most 131068; a host profile declares its own, section 11; v7 called it
+`FS_STR_BYTES`, which still sets it). Constants live in the image and take none; a json
+constant is made in memory when it is used. Each **block** costs:
 
-A string **in use** is one a global, the value stack, the event queue or a parameter
-change being checked refers to. Creating a string of n bytes
+* a string of n bytes: `4 + 4·⌈(n+1)/4⌉` (a 4-byte header, the bytes and a NUL, rounded up
+  to 4); the empty string costs nothing;
+* an array with room for c entries: `8 + 12·c`; an object: `8 + 16·c`. Its keys are strings
+  and cost as such; null, bools and numbers inside cost nothing more.
 
-* faults with **12** if it can never fit: n > 65535, or its cost alone is more than
-  `FS_STR_BYTES`;
-* faults with **11** if the costs of the strings in use, plus its own, are more than
-  `FS_STR_BYTES`;
+A container made whole (a literal, `json_parse`, a copy, `keys`) has room for exactly its
+entries. When a container is full and gets one more (a new key, `append`), a new block
+replaces it with room for 4 entries if it had room for fewer than 2, else for twice as
+many; the entries move there, and the old block is garbage.
+
+A block **in use** is one a global, the value stack, the event queue or a parameter
+change being checked refers to, or one a block in use refers to. Making a block
+
+* faults with **12** if it can never fit: a string over 65535 bytes, or a cost alone
+  above `FS_MEM_BYTES`;
+* faults with **11** if the costs of the blocks in use, plus its own, are above
+  `FS_MEM_BYTES`;
 * succeeds otherwise.
 
 This rule is the whole contract: when the VM reclaims memory does not change the outcome,
 so both VMs fault at the same instruction. While an instruction or extern runs, its
-operands stay on the stack, so they are in use. (The C VM allocates from the bottom of
-string memory; when the next string doesn't fit it **collects**: it marks the strings in
-use, slides them down in order and rewrites every reference, so afterwards exactly their
-costs are taken. A pointer from `fs_str()` is therefore valid only until the VM next
-creates a string. The Python VM keeps a running total and, when it would pass the limit,
-recounts the strings in use.)
+operands stay on the stack, so they are in use, and so are the blocks an instruction has
+made and not yet stored (a copy being made, the keys and values of a json being parsed).
+An operation that faults part way keeps what it had done (an `append` loop that runs out
+of memory keeps the entries added before). (The C VM allocates from the bottom of memory;
+when the next block doesn't fit it **collects**: it marks the blocks in use, slides them
+down in order and rewrites every reference, also inside containers, so afterwards exactly
+their costs are taken. A pointer from `fs_str()` is therefore valid only until the VM next
+makes a block. The Python VM keeps a running total and, when it would pass the limit,
+recounts the blocks in use.)
+
+**Copies.** A json is stored as a copy of its containers (strings are shared, being
+immutable), so no two variables or entries ever share a container. The compiler copies
+(`JCOPY`) where sharing could be told apart; it does not copy a value nothing else refers
+to: a literal, `null`, a scalar, the result of a call (`json_parse`, `keys`, a func), a
+func's local or parameter being returned. A func's json arguments are copied for it.
+`for` copies the value it goes over only if the body may change it, and gives the loop
+variable its own copy only if the body changes it. Which copies are made is part of the
+compiled code, so both VMs count the same.
 
 `fs_post` copies the host's string arguments into string memory (the queue entry is reserved
 first, so the strings already copied are roots); if there is no room the event is not
@@ -707,7 +845,7 @@ can point straight into the buffer.
 ```
 Header (40 bytes)
   0  u8[4]  magic "FSB1"
-  4  u16    format version (6; format 5 is still loaded, see below)
+  4  u16    format version (7 with json, else 6; formats 5 and 6 are still loaded, see below)
   6  u16    flags            bit0: debug section present
                               bit1: needs float values     (refused by FS_NO_FLOAT builds)
                               bit2: needs time values      (refused by FS_NO_TIME builds)
@@ -717,6 +855,8 @@ Header (40 bytes)
                               bit4: converts floats or times to or from text: str(float),
                                     str(time), float(str), time(str)
                                     (refused by FS_NO_TEXT builds)
+                              bit5: uses json (format 7; refused by FS_NO_JSON and
+                                    FS_NO_STR builds)
   8  u16    program name     (string index, 0xFFFF = none)
  10  u16    program version
  12  u16    n_strings
@@ -761,13 +901,20 @@ parameters by name). The check routine runs like a handler with `argc` 0 and `nl
 owns one event (named like the timer). The code size is limited to 64 KiB (jump targets
 are absolute `u16`).
 
-Type codes: 0 int, 1 float, 2 str, 3 time, 5 bool; an extern's return type 4 = returns
-nothing. Parameter types are packed 2 bits each, the first parameter in the lowest bits
+Type codes: 0 int, 1 float, 2 str, 3 time, 5 bool, 6 json; an extern's return type 4 =
+returns nothing. Parameter types are packed 2 bits each, the first parameter in the lowest bits
 (externs up to 16 parameters, events up to 8); a bool parameter is the bit of its
 position in the bool mask (its 2 bits are 0). A global's 8 bytes are an i64 for int (the
 low 32 bits are used) and time, an IEEE double for float, 0 or 1 for bool, and the
-string-table index for str. Strings may hold any bytes (constant folding can produce
-non-UTF-8). A bool parameter has no range.
+string-table index for str; for json 0 (null) or 1 + the string-table index of its
+canonical text (3.3), which the VM parses when it resets (a value that doesn't fit in
+memory starts as null). Strings may hold any bytes (constant folding can produce
+non-UTF-8). A bool parameter has no range. Parameters cannot be json.
+
+**Format 7** is format 6 plus json: type 6, the instructions 70–7E and built-ins 39–49. The
+compiler writes it only for programs that use json (bit 5), so a program without json is
+format 6 and runs on older VMs. A format-6 image with any of these is refused or faults
+with 5 as a bad opcode.
 
 **Format 5** images (0.6 to 0.9) have no bool: no bool masks (an extern entry is 8
 bytes, an event's mask byte is reserved), no type 5, no `PUSHB` and no built-ins 37 and
@@ -822,6 +969,25 @@ Operand types other than those listed fault with 10. An int is promoted to float
 `PUSH8`/`PUSH` + `BUILTIN 0` (4–7 bytes instead of 9).
 | TSTOP | 64 | u16 | – | |
 | LOGD LOGI LOGW LOGE | 65–68 | u16 | v1 … vn → | log at level debug/info/warning/error: the u16 is the template string; its `{}` slots give n (n > 16: fault 5); the host's log handler gets the template and v1 … vn |
+| PUSHN | 70 | – | → null | |
+| JARR JOBJ | 71 72 | u16 c | → j | a new empty array / object with room for c entries |
+| JADD | 73 | – | a v → a | append v to the array a (as a literal's entry: no copy) |
+| JPUT | 74 | – | o k v → o | set key k (a str) of the object o to v |
+| JGET | 75 | – | j k → v | `j[k]` (3.3): the entry, or null |
+| JCOPY | 76 | – | j → j' | a copy of a container (anything else is left as it is) |
+| JEQ | 77 | – | a b → b | deep equality (3.3) of two json values or scalars |
+| JSETG JSETL | 78 79 | u16 g / u8 l, u8 n | k1 … kn v → | path assignment into a global / local (n ≥ 1) |
+| JAPPG JAPPL | 7A 7B | u16 g / u8 l, u8 n | k1 … kn v → | `append(v[k1]…[kn], v)`; n may be 0 |
+| JREMG JREML | 7C 7D | u16 g / u8 l, u8 n | k1 … kn → | `remove(v[k1]…[kn-1], kn)` (n ≥ 1) |
+| JNEXT | 7E | u8 l, u16 end | → x, or jump | the local l holds what a `for` goes over and l+1 the next index (int): if there is an entry at that index, it is pushed (an array's entry or an object's key) and the index counted up; otherwise jump to end |
+
+The path instructions check, in order: the stack and their operands (fault 2, 5, 10); the
+depth of the result (fault 14: n + the depth of v above `FS_JSON_DEPTH` for JSET, n + 1 +
+that for JAPP); then they walk the path, creating what 3.3 says, and fault 13 where it says.
+A new key gets room in its object before the container it leads to is made. JARR and JOBJ
+fault 1 on a full stack before they take memory. Built-ins 39–49 are `has`, `len(json)`,
+`kind`, `get`, `keys`, `json_text`, `json_parse`, `int(json)`, `float(json)`, `str(json)`,
+`bool(json)`; their json arguments may be scalars (int, float, str, bool), taken as json.
 
 ### 8.2 Frames
 
@@ -885,6 +1051,8 @@ u8[4] "FSNP"   u16 version (1)   u32 image hash   i16 state (-1: none)   u16 n_g
 n_globals × { u8 type, value }   int: i32   float: f64   time: i64 ms   bool: u8 0/1
                                  str: u8 kind: 0 empty | 1 image string, u16 index |
                                                2 run-time string, u16 len, bytes
+                                 json (type 6 for a json global, also when null):
+                                      u32 len, its canonical text
 u16 n_timers
 n_timers × { u8 flags (bit0 active, bit1 periodic), i32 period, i64 remaining, i16 owner }
                                  a stopped timer is all zeros with owner -1
@@ -894,6 +1062,10 @@ Parameters are globals, so a snapshot carries their values.
 
 Restoring replaces the run-time state (as `reset`, then the snapshot's state, globals —
 the parameters included — and timers; no `boot`, no `enter`). It checks the hash, the counts and every global's type.
+json globals are null until their turn; then the strings and json values are made in
+global order. If they don't fit in memory, restoring fails (`FS_ERR_MEM`; Python:
+`ValueError`) and the variables are not all restored: start the VM again or restore
+another snapshot.
 In host-timer mode the host is asked to start every active timer again with its
 remaining time (built-in timers keep counting from where they were).
 
@@ -904,7 +1076,8 @@ of frames, each `varint length` followed by that many bytes: `u8 tag`, then the 
 `varint` is LEB128 (7 bits a byte, low first, bit 7 = more); `zigzag` maps signed to
 unsigned (0, -1, 1, -2 … → 0, 1, 2, 3 …). Inside frames a value is encoded by the type
 the image declares for it, without a tag: int zigzag varint, float f64, time zigzag
-varint (ms), str varint length + bytes, bool one byte (0 or 1).
+varint (ms), str varint length + bytes, bool one byte (0 or 1), json varint length + its
+canonical text.
 
 | tag | frame | payload | when |
 |---|---|---|---|
@@ -1000,6 +1173,8 @@ the value as in 10.2. Values of globals carry no tag: the header declares their 
 
 Version 2 (0.10) added bool values (type 5) and moved CALL's refused marker from `5` to
 `6`; a reader accepts version 1 streams, where the marker is `5` and there are no bools.
+Version 3 (0.15) adds json values (type 6, a tagged one also for null); it is written
+only for programs that use json (format-7 images), so other streams stay version 2.
 
 When they are written:
 
@@ -1007,7 +1182,9 @@ When they are written:
   `restore()`. Both clear the pending changes.
 * A global is *changed* when a store gives it a value that differs from the one it holds
   (other type, or int/time value, float bits, str bytes); storing the same value is no
-  change. An accepted parameter change sends its changed parameters in a GLOBALS frame at
+  change. A json global that holds a container counts as changed by every store and by
+  every path assignment, `append` and `remove` on it that completes (one that faults part
+  way also counts if it had already made the global a container). An accepted parameter change sends its changed parameters in a GLOBALS frame at
   once. Changed globals are sent in one GLOBALS frame when a handler ends (normally, by
   `goto_state` or by a fault), before a STATE or HANDLER frame, and when a step finds
   nothing to do; nothing is sent if nothing changed. A global the host sets
@@ -1067,10 +1244,11 @@ event fill(int side, float price, float size_lots)
 * The tags change nothing in a script. Scripts declare their externs and events as
   before, and the compiler doesn't read profiles.
 * **Limits.** `@limits NAME=N ...` in the profile's own note (above `flow`) states the
-  host VM's limits. The only one so far is `str_bytes`, its string memory (`FS_STR_BYTES`,
-  7.1; 1152 if not stated). `flowscript run --board B` / `--host H.fsh` runs scripts with
-  them, so a desktop run faults where the host would. The ESP32 boards' profile says
-  `# @limits str_bytes=8192`.
+  host VM's limits. The only one so far is `mem_bytes`, its memory for strings and json
+  (`FS_MEM_BYTES`, 7.1; 1152 if not stated; `str_bytes`, its name before 0.15, still
+  works). `flowscript run --board B` / `--host H.fsh` runs scripts with them, so a desktop
+  run faults where the host would. The ESP32 boards' profile says
+  `# @limits mem_bytes=8192`.
 
 **Checking a script.** A script fits a host when:
 

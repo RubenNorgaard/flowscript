@@ -1,4 +1,7 @@
 # HTTPS + JSON for scripts on the ESP32-C6 (parked)
+**Superseded in part (2026-12-10):** scripts get a `json` type instead of the path
+functions below (`json.md`). The HTTPS parts (certificates, secrets, partition) still apply.
+
 Parked on 2026-12-10, to resume after strings move to one byte budget per VM (SPEC v7, 0.14.0).
 The 64-byte assumptions below become "the board's string budget" (8 KB on the ESP32 boards).
 

@@ -554,8 +554,10 @@ static void exec_line(char *line)
             printf("%02x", snap[k]);
         putchar('\n');
     } else if (strcmp(w[0], "restore") == 0) {
-        if (fs_restore(&vm, snap, (size_t)snap_len) != FS_OK)
-            die("restore failed", NULL);
+        if (fs_restore(&vm, snap, (size_t)snap_len) != FS_OK) {
+            printf("restore failed\n");
+            return;
+        }
         last_state = fs_state(&vm);
         printf("restored\n");
     } else if (strcmp(w[0], "keyframe") == 0) {

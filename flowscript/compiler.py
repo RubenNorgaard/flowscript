@@ -12,7 +12,12 @@ from .parser import parse, COMPARE_OPS
 from .bytecode import Program, OPCODES, BUILTIN_EVENTS, EV_BOOT, EV_ENTER, EV_EXIT, EV_PARAMS
 from . import intops
 from . import values as V
-from .values import INT, FLOAT, STR, TIME, BOOL, TYPE_NAMES, TYPE_CODES, NONE_TYPE
+from .values import INT, FLOAT, STR, TIME, BOOL, JSON, TYPE_NAMES, TYPE_CODES, NONE_TYPE
+from . import jsonv as J
+
+JSON_SCALARS = (INT, FLOAT, STR, BOOL)   # convert to json implicitly
+JSON_WRAPS = ("has", "get", "kind", "keys", "json_text")   # built-ins that take any value as json
+MAX_PATH = 255
 
 VOID = None     # the "type" of a call that returns nothing
 
@@ -68,6 +73,7 @@ class Routine:
         self.locals = list(params)
         self.types = list(types)  # type code per local slot
         self.declared = set(params)
+        self.loopvars = set()     # for-loop variables (visible only inside their loop)
         self.returns = returns    # functions: None, a type code, or a tuple of them (several results)
 
     def declare(self, name, t, node, comp):
@@ -172,6 +178,14 @@ class Compiler:
                 self.code += b"\0\0"
             else:
                 self.code += struct.pack("<H", arg)
+        elif kind == "u16u8":
+            self.code += struct.pack("<HB", *arg)
+        elif kind == "u8u8":
+            self.code += struct.pack("<BB", *arg)
+        elif kind == "u8u16":
+            self.code += struct.pack("<B", arg[0])
+            arg[1].refs.append(pc + 2)
+            self.code += b"\0\0"
         if nd is not None:
             self.dbg.pc_node[pc] = nd["id"]
             self.dbg.pc_line[pc] = nd.get("line", 0)
@@ -204,6 +218,8 @@ class Compiler:
             return self.emit("PUSHF", v, node)
         if t == STR:
             return self.emit("PUSHS", self.string(v.b), node)
+        if v is None:
+            return self.emit("PUSHN", None, node)
         return self.emit("PUSHT", v.ms, node)
 
     def convert_const(self, v, want, node, what="value"):
@@ -229,6 +245,8 @@ class Compiler:
         for item in self.ast["items"]:
             if item["type"] == "param":
                 self.define(item["name"], "param", item)
+                if item["vtype"] == "json":
+                    raise self.err("a parameter cannot be json", item)
                 if len(self.params) >= MAX_PROGRAM_PARAMS:
                     raise self.err("a program has at most %d parameters" % MAX_PROGRAM_PARAMS, item)
                 self.params[item["name"]] = len(p.globals)
@@ -252,6 +270,8 @@ class Compiler:
                 self.define(item["name"], t, item)
                 self.check_params(item["params"], item)
                 ptypes = self.param_types(item)
+                if JSON in ptypes or item.get("returns") == "json":
+                    raise self.err("json in extern signatures is not supported yet", item)
                 ret = self.type_code(item["returns"], item) if item.get("returns") else None
                 self.externs[item["name"]] = (len(p.externs), len(item["params"]), ptypes, ret)
                 p.externs.append((item["name"], len(item["params"]), tuple(ptypes),
@@ -263,6 +283,8 @@ class Compiler:
                 if len(params) > MAX_EVENT_ARGS:
                     raise self.err("events can have at most %d parameters" % MAX_EVENT_ARGS, item)
                 ptypes = self.param_types(item)
+                if JSON in ptypes:
+                    raise self.err("json event parameters are not supported yet", item)
                 self.events[item["name"]] = (len(p.events), len(params), params, ptypes)
                 p.events.append((item["name"], len(params), tuple(ptypes)))
             elif t == "timer":
@@ -430,6 +452,12 @@ class Compiler:
         t = self.type_code(item.get("vtype") or "int", item)
         if item.get("value") is None:
             return V.zero(t)
+        if t == JSON:
+            ok, c = self.const_json(item["value"])
+            if not ok:
+                raise self.err("a json variable starts with a constant, e.g. {\"a\": 1} or [] "
+                               "(set other values in a handler)", item["value"])
+            return None if c is None else J.JText(J.text(c))
         return self.convert_const(self.const_value(item["value"]), t, item["value"],
                                   "the initial value of '%s'" % item["name"])
 
@@ -442,6 +470,38 @@ class Compiler:
                 raise self.err("duplicate parameter '%s'" % prm, node)
             seen.add(prm)
 
+    def const_json(self, e):
+        """(True, value) for a constant json expression (a literal of constants), else
+        (False, None)."""
+        t = e["type"]
+        if t == "null":
+            return True, None
+        if t == "jarr":
+            a = J.JArr()
+            for it in e["items"]:
+                ok, v = self.const_json(it)
+                if not ok:
+                    return False, None
+                a.items.append(v)
+            a.cap = len(a.items)
+            return True, a
+        if t == "jobj":
+            o = J.JObj()
+            for en in e["entries"]:
+                k = self.try_fold(en["key"])
+                ok, v = self.const_json(en["value"])
+                if not ok or V.type_of(k) != STR:
+                    return False, None
+                if k.b in o.d:
+                    raise self.err("key %s is given twice" % V.quote(k.b), en["key"])
+                o.d[k.b] = [k, v]
+            o.cap = len(o.d)
+            return True, o
+        v = self.try_fold(e)
+        if v is None or V.type_of(v) not in JSON_SCALARS:
+            return False, None
+        return True, v
+
     def const_value(self, e):
         v = self.try_fold(e)
         if v is None:
@@ -451,6 +511,8 @@ class Compiler:
     def try_fold(self, e):
         """Evaluate a constant expression (a typed value), or return None."""
         t = e["type"]
+        if t in ("null", "jarr", "jobj", "index"):
+            return None
         if t == "num":
             v = e["value"]
             return v if isinstance(v, float) else intops.wrap(v)
@@ -483,6 +545,8 @@ class Compiler:
                 return None
             op = e["op"]
             ta, tb = V.type_of(a), V.type_of(b)
+            if JSON in (ta, tb):
+                return None
             if op in ("and", "or", "xor"):
                 if not ta == tb == BOOL:
                     return None
@@ -512,6 +576,8 @@ class Compiler:
             idx, ptypes, _ret = hit
             if idx == "identity":
                 return args[0]
+            if idx >= V.JSON_BUILTINS:
+                return None
             if V.BUILTINS[idx][0] in V.IMPURE:
                 return None
             args = [float(a) if pt == FLOAT and V.type_of(a) == INT else a for a, pt in zip(args, ptypes)]
@@ -645,8 +711,14 @@ class Compiler:
                     walk(st.get("else_body"), True)
                 elif st["type"] == "while":
                     walk(st["body"], True)
+                elif st["type"] == "for":
+                    found.append((st, True))
+                    walk(st["body"], True)
         walk(body, False)
         for st, nested in found:
+            if st["type"] == "for":
+                self.declare_for(st, node)
+                continue
             if st["name"] in (self.state_vars.get(self.cur_state) or {}):
                 raise self.err("local '%s' would hide the state variable of the same name" % st["name"], st)
             if st["name"] in self.params:
@@ -659,6 +731,31 @@ class Compiler:
             if t != INT and nested:
                 self.push_const(V.zero(t), node)
                 self.emit("STOREL", idx, node)
+
+    def declare_for(self, st, node):
+        """A for loop: its variable (a json local; one already declared json is reused) and
+        two hidden slots, the value it goes over and the position."""
+        r = self.routine
+        name = st["var"]
+        if name in r.locals:
+            if name not in r.loopvars:
+                raise self.err("'%s' is already declared: a loop variable is a new name" % name, st)
+        else:
+            r.loopvars.add(name)
+            self.check_local_name(name, st)
+            idx = r.declare(name, JSON, st, self)
+            self.push_const(None, node)
+            self.emit("STOREL", idx, node)
+        r.declare("$for%d" % st["id"], JSON, st, self)
+        r.declare("$i%d" % st["id"], INT, st, self)
+
+    def check_local_name(self, name, st):
+        if name in (self.state_vars.get(self.cur_state) or {}):
+            raise self.err("local '%s' would hide the state variable of the same name" % name, st)
+        if name in self.params:
+            raise self.err("local '%s' would hide the parameter of the same name" % name, st)
+        if name in self.globals or name in self.consts:
+            raise self.err("local '%s' would hide a global of the same name" % name, st)
 
     def end_routine(self, start, node, state=None):
         self.dbg.routines.append({
@@ -750,10 +847,13 @@ class Compiler:
             self.dbg.node_lines[v["id"]] = v.get("line", 0)
             self.dbg.stmt_starts[len(self.code)] = v["id"]
             idx = self.state_vars[state["name"]][v["name"]]
-            if v.get("value") is not None:
-                self.track(v["value"])
-                self.track_subtree(v["value"])
-            self.push_const(self.prog.globals[idx], v)
+            if self.global_types[idx] == JSON and v.get("value") is not None:
+                self.json_value(v["value"], "'%s' is json:" % v["name"])
+            else:
+                if v.get("value") is not None:
+                    self.track(v["value"])
+                    self.track_subtree(v["value"])
+                self.push_const(self.prog.globals[idx], v)
             self.emit("STOREG", idx, v)
             self.cur_stmt, self.cur_node = saved
 
@@ -809,7 +909,10 @@ class Compiler:
             self.err("unknown variable '%s' (declare it with a type, e.g. 'int %s = 0')" % (name, name), s)
 
     def store(self, name, s, t, value):
-        self.expr(value, t, "'%s' is %s:" % (name, TYPE_NAMES[t]))
+        if t == JSON:
+            self.json_value(value, "'%s' is json:" % name)
+        else:
+            self.expr(value, t, "'%s' is %s:" % (name, TYPE_NAMES[t]))
         r = self.routine
         if name in r.locals and r.visible(name):
             self.emit("STOREL", r.locals.index(name), s)
@@ -819,7 +922,9 @@ class Compiler:
     def stmt_local(self, s):
         idx = self.routine.locals.index(s["name"])
         t = self.routine.types[idx]
-        if s.get("value") is not None:
+        if s.get("value") is not None and t == JSON:
+            self.json_value(s["value"], "'%s' is json:" % s["name"])
+        elif s.get("value") is not None:
             self.expr(s["value"], t, "'%s' is %s:" % (s["name"], TYPE_NAMES[t]))
         else:
             self.push_const(V.zero(t), s)
@@ -841,6 +946,8 @@ class Compiler:
         self.emit(self.LOG_OPS[s["level"]], self.string(V.log_template(pieces).encode("utf-8", "surrogateescape")), s)
 
     def stmt_call(self, s):
+        if s["name"] in ("append", "remove") and s["name"] not in self.funcs and s["name"] not in self.externs:
+            return self.stmt_jpath(s)
         _kind, _idx, _pt, ret = self.call_target(s)
         self.call(s, s)
         for _ in range(max(1, self.n_results(ret))):    # a call without results pushes int 0
@@ -866,7 +973,7 @@ class Compiler:
         self.call(call, s)
         r = self.routine
         for name, tt, rt in reversed(list(zip(targets, ttypes, ret))):     # the last result is on top
-            if rt != tt:
+            if rt != tt and not (tt == JSON and rt in JSON_SCALARS):
                 if rt == INT and tt == FLOAT:
                     self.emit("BUILTIN", 0, node=s)                       # float(int)
                 else:
@@ -952,6 +1059,7 @@ class Compiler:
                                                                     len(s["values"])), s)
             for i, (e, t) in enumerate(zip(s["values"], ret)):
                 self.expr(e, t, "result %d of '%s' is %s:" % (i + 1, self.routine.name, TYPE_NAMES[t]))
+                self.copy_out(e, t)
             self.emit("RETN", len(ret), node=s)
             return
         if isinstance(ret, tuple):
@@ -968,7 +1076,145 @@ class Compiler:
             raise self.err("'%s' returns nothing: declare its type, e.g. 'func %s(...) -> int:'"
                            % (self.routine.name, self.routine.name), s)
         self.expr(v, self.routine.returns, "'%s' returns %s:" % (self.routine.name, TYPE_NAMES[self.routine.returns]))
+        self.copy_out(v, self.routine.returns)
         self.emit("RET", node=s)
+
+    def copy_out(self, e, t):
+        """A json result is copied unless it is fresh or belongs to the returning routine."""
+        if t == JSON and not self.fresh(e) and not self.local_rooted(e):
+            self.emit("JCOPY", node=e)
+
+    # -- json statements ---------------------------------------------------------------
+    def json_target(self, name, s):
+        """-> (local?, slot) of a json variable changed in place."""
+        t = self.target_type(name, s)
+        if t != JSON:
+            raise self.err("'%s' is %s: only a json variable has entries" % (name, TYPE_NAMES[t]), s)
+        r = self.routine
+        if name in r.locals and r.visible(name):
+            return True, r.locals.index(name)
+        return False, self.global_index(name, s)
+
+    def path_keys(self, keys, s):
+        if len(keys) > MAX_PATH:
+            raise self.err("a json path has at most %d keys" % MAX_PATH, s)
+        for k in keys:
+            kt = self.value_type(k)
+            if kt not in (INT, STR, JSON):
+                raise self.err("a key is a str (object) or an int (array), not %s" % TYPE_NAMES[kt], k)
+            self.expr(k)
+
+    def stmt_jset(self, s):
+        local, slot = self.json_target(s["target"], s)
+        self.path_keys(s["keys"], s)
+        self.json_value(s["value"], "a json entry:")
+        self.emit("JSETL" if local else "JSETG", (slot, len(s["keys"])), s)
+
+    @staticmethod
+    def split_path(e):
+        keys = []
+        while e["type"] == "index":
+            keys.insert(0, e["key"])
+            e = e["obj"]
+        return e, keys
+
+    def stmt_jpath(self, s):
+        """append(path, value) and remove(path, key): change a json variable in place."""
+        name = s["name"]
+        args = s.get("args") or []
+        if len(args) != 2:
+            raise self.err("%s() takes 2 arguments: %s" % (
+                name, "append(list, value)" if name == "append" else "remove(json, key or index)"), s)
+        root, keys = self.split_path(args[0])
+        if root["type"] != "name":
+            raise self.err("the first argument of %s() is a json variable, or a path into one "
+                           "such as j[\"list\"]" % name, args[0])
+        for k in keys:
+            self.track(k)
+        local, slot = self.json_target(root["name"], s)
+        if name == "append":
+            self.path_keys(keys, s)
+            self.json_value(args[1], "append(list, value):")
+            self.emit("JAPPL" if local else "JAPPG", (slot, len(keys)), s)
+        else:
+            self.path_keys(keys + [args[1]], s)
+            self.emit("JREML" if local else "JREMG", (slot, len(keys) + 1), s)
+
+    def stmt_for(self, s):
+        r = self.routine
+        it = s["iter"]
+        t = self.value_type(it)
+        if t != JSON:
+            raise self.err("for goes over a json array or object, not %s" % TYPE_NAMES[t], it)
+        snap = r.locals.index("$for%d" % s["id"])
+        var = r.locals.index(s["var"])
+        self.expr(it, JSON)
+        copy_it, copy_var = self.for_needs_copy(s)
+        if not self.fresh(it) and copy_it:
+            self.emit("JCOPY", node=s)
+        self.emit("STOREL", snap, s)
+        self.emit("PUSH8", 0, s)
+        self.emit("STOREL", snap + 1, s)
+        top, end = Label(), Label()
+        self.place(top)
+        self.dbg.stmt_starts[top.pc] = s["id"]
+        self.emit("JNEXT", (snap, end), s)
+        if s["var"] in r.declared:
+            raise self.err("loop variable '%s' is already in use by an enclosing loop" % s["var"], s)
+        r.declared.add(s["var"])
+        if copy_var:                       # the body changes it: its own copy
+            self.emit("JCOPY", node=s)
+        self.emit("STOREL", var, s)
+        self.block(s["body"])
+        self.emit("JMP", top, s)
+        self.place(end)
+        self.finish_labels([top, end])
+        # the loop variable ends with the loop; neither it nor the hidden value keeps a
+        # reference into what the loop went over
+        r.declared.discard(s["var"])
+        self.emit("PUSHN", None, s)
+        self.emit("STOREL", var, s)
+        self.emit("PUSHN", None, s)
+        self.emit("STOREL", snap, s)
+
+    def for_needs_copy(self, s):
+        """-> (copy the value gone over, copy each element).  The loop goes over the value as
+        it was: it is copied unless the body cannot change it (the body does not write that
+        variable and, for a global, calls no function).  The loop variable gets its own copy
+        of each element if the body changes it."""
+        root, _keys = self.split_path(s["iter"])
+        name = root.get("name")
+        r = self.routine
+        is_local = name in r.locals and r.visible(name)
+        written, calls = set(), [False]
+
+        def walk(o):
+            if isinstance(o, list):
+                for x in o:
+                    walk(x)
+                return
+            if not isinstance(o, dict):
+                return
+            ty = o.get("type")
+            if ty in ("assign",):
+                written.add(o["target"])
+            elif ty == "jset":
+                written.add(o["target"])
+            elif ty == "massign":
+                written.update(o["targets"])
+            elif ty in ("local", "for"):
+                written.add(o.get("name") or o.get("var"))
+            elif ty in ("call", "callx"):
+                if o["name"] in ("append", "remove") and o.get("args"):
+                    written.add(self.split_path(o["args"][0])[0].get("name"))
+                if o["name"] in self.funcs or o["name"] in self.externs:
+                    calls[0] = True
+            for k, v in o.items():
+                if k != "note" and isinstance(v, (dict, list)):
+                    walk(v)
+        walk(s["body"])
+        return (root["type"] != "name" or name in written or (calls[0] and not is_local),
+                s["var"] in written)
 
     # -- expressions -----------------------------------------------------------------
     def mark(self, e, pc):
@@ -987,6 +1233,27 @@ class Compiler:
             return BOOL
         if t == "str":
             return STR
+        if t == "null":
+            return JSON
+        if t == "jarr":
+            for it in e["items"]:
+                self.json_ok(it)
+            return JSON
+        if t == "jobj":
+            for en in e["entries"]:
+                kt = self.value_type(en["key"])
+                if kt not in (STR, JSON):
+                    raise self.err("an object key is a str, not %s" % TYPE_NAMES[kt], en["key"])
+                self.json_ok(en["value"])
+            return JSON
+        if t == "index":
+            ot = self.value_type(e["obj"])
+            if ot != JSON:
+                raise self.err("only a json value has entries ([...]); this is %s" % TYPE_NAMES[ot], e)
+            kt = self.value_type(e["key"])
+            if kt not in (INT, STR, JSON):
+                raise self.err("a key is a str (object) or an int (array), not %s" % TYPE_NAMES[kt], e["key"])
+            return JSON
         if t == "name":
             return self.var_type(e["name"], e)
         if t in ("callx", "call"):
@@ -1024,6 +1291,15 @@ class Compiler:
                 if rt != BOOL:
                     self.need_bool(e["right"], rt, "'%s' needs conditions (bool)" % op)
                 return BOOL
+            if JSON in (lt, rt):
+                if op in ("==", "!="):
+                    self.json_ok(e["left"])
+                    self.json_ok(e["right"])
+                    return BOOL
+                if op == "+":
+                    raise self.err("cannot use '+' on json: json_text(j) gives its text, or "
+                                   "convert it, e.g. int(j)", e)
+                raise self.err("cannot use '%s' on json: convert it first, e.g. int(j) or float(j)" % op, e)
             r = V.binary_type(op, lt, rt)
             if r is None and self.coerce and BOOL in (lt, rt) and {lt, rt} <= {BOOL, INT, FLOAT}:
                 # a truth value used as a number (format 5 code): int(...) it
@@ -1040,6 +1316,46 @@ class Compiler:
         raise self.err("unknown expression type '%s'" % t, e)
 
     # -- bool checks (and, with coerce=True, the format-5 -> 6 rewrite of flowscript migrate) ----
+    def json_ok(self, e):
+        """e's value can be a json value (an int, float, str or bool converts)."""
+        t = self.value_type(e)
+        if t == TIME:
+            raise self.err("a time does not convert to json: write str(t)", e)
+        if t != JSON and t not in JSON_SCALARS:
+            raise self.err("%s does not convert to json" % TYPE_NAMES[t], e)
+        return t
+
+    def fresh(self, e):
+        """A json value nothing else refers to (storing it needs no copy)."""
+        t = e["type"]
+        if t in ("null", "jarr", "jobj"):
+            return True
+        if t == "index":
+            return False
+        if self.value_type(e) != JSON:
+            return True                      # a scalar
+        if t in ("callx", "call"):
+            name = e["name"]
+            if name in self.funcs or name in self.externs:
+                return True                  # results are copied out (copy_out)
+            if name == "json":
+                return self.value_type(e["args"][0]) != JSON
+            return name in ("keys", "json_parse")
+        return False
+
+    def local_rooted(self, e):
+        """A json value inside a local of this routine (it ends with the call)."""
+        e, _keys = self.split_path(e)
+        r = self.routine
+        return (e["type"] == "name" and e["name"] in r.locals and r.visible(e["name"])
+                and e["name"] not in r.loopvars)
+
+    def json_value(self, e, what="value"):
+        """e as a json value to be stored: copied unless fresh."""
+        self.expr(e, JSON, what)
+        if not self.fresh(e):
+            self.emit("JCOPY", node=e)
+
     def need_bool(self, e, t, msg):
         """e (of type t) is used as a condition: an error, or with coerce, 'e != 0'."""
         if self.coerce and t == INT:
@@ -1097,8 +1413,12 @@ class Compiler:
         elif self.coerce and t == INT and want == BOOL:
             self.wrap_truth(e)
             t = BOOL
-        if want is not None and t != want and not (t == INT and want == FLOAT):
+        if want == JSON and t != JSON:
+            self.json_ok(e)
+        elif want is not None and t != want and not (t == INT and want == FLOAT):
             hint = ""
+            if t == JSON:
+                hint = ": convert it, e.g. %s(j)" % TYPE_NAMES[want]
             if t == INT and want == BOOL:
                 hint = ": compare it, e.g. x != 0"
             elif t == BOOL and want in (INT, FLOAT):
@@ -1109,6 +1429,7 @@ class Compiler:
         self.cur_node = e
         folded = self.try_fold(e)
         if folded is not None:
+            t = V.type_of(folded) if want == JSON else t
             if want == FLOAT and V.type_of(folded) == INT:
                 folded = float(folded)
                 t = FLOAT
@@ -1130,6 +1451,32 @@ class Compiler:
         et = e["type"]
         if et == "str":
             self.mark(e, self.emit("PUSHS", self.string(e["value"])))
+        elif et == "null":
+            self.mark(e, self.emit("PUSHN"))
+        elif et == "jarr":
+            self.mark(e, self.emit("JARR", len(e["items"])))
+            for it in e["items"]:
+                self.json_value(it)
+                self.cur_node = e
+                self.emit("JADD")
+        elif et == "jobj":
+            seen = set()
+            self.mark(e, self.emit("JOBJ", len(e["entries"])))
+            for en in e["entries"]:
+                k = self.try_fold(en["key"])
+                if k is not None and V.type_of(k) == STR:
+                    if k.b in seen:
+                        raise self.err("key %s is given twice" % V.quote(k.b), en["key"])
+                    seen.add(k.b)
+                self.expr(en["key"])
+                self.json_value(en["value"])
+                self.cur_node = e
+                self.emit("JPUT")
+        elif et == "index":
+            self.expr(e["obj"])
+            self.expr(e["key"])
+            self.cur_node = e
+            self.mark(e, self.emit("JGET"))
         elif et == "name":
             name = e["name"]
             r = self.routine
@@ -1161,6 +1508,13 @@ class Compiler:
                 self.expr(e["right"])
                 self.cur_node = e
                 self.mark(e, self.emit("NE"))
+            elif JSON in (self.value_type(e["left"]), self.value_type(e["right"])):
+                self.expr(e["left"])
+                self.expr(e["right"])
+                self.cur_node = e
+                self.mark(e, self.emit("JEQ"))
+                if op == "!=":
+                    self.emit("NOT")
             else:
                 rt, pl, pr = V.binary_type(op, self.value_type(e["left"]), self.value_type(e["right"]))
                 self.expr(e["left"], FLOAT if pl else None)
@@ -1171,11 +1525,12 @@ class Compiler:
             raise self.err("unknown expression type '%s'" % et, e)
 
     def track_subtree(self, e):
-        for k in ("left", "right", "operand"):
+        for k in ("left", "right", "operand", "obj", "key"):
             if isinstance(e.get(k), dict):
                 self.track(e[k])
                 self.track_subtree(e[k])
-        for a in e.get("args") or []:
+        for a in (e.get("args") or []) + (e.get("items") or []) + \
+                [x for en in e.get("entries") or [] for x in (en["key"], en["value"])]:
             if isinstance(a, dict):
                 self.track(a)
                 self.track_subtree(a)
@@ -1183,21 +1538,32 @@ class Compiler:
     def resolve_builtin(self, name, argtypes, node, quiet=False):
         """-> (builtin id or "identity", param types, return type), None if not a builtin."""
         cands = [(i, b) for i, b in enumerate(V.BUILTINS) if b[0] == name]
-        if not cands:
+        if not cands and name != "json":
             return None
         if len(argtypes) == 1 and (name, argtypes[0]) in V.IDENTITY:
             return "identity", (argtypes[0],), argtypes[0]
+        if name == "json" and len(argtypes) == 1 and (argtypes[0] in JSON_SCALARS or argtypes[0] == JSON):
+            return "identity", (argtypes[0],), JSON
+        if name == "json":
+            if quiet:
+                return None
+            if argtypes == [TIME]:
+                raise self.err("a time does not convert to json: write str(t)", node)
+            raise self.err("json() takes one value (int, float, str, bool or json)", node)
         exact = [c for c in cands if list(c[1][1]) == list(argtypes)]
         if exact:
             i, b = exact[0]
             return i, b[1], b[2]
         loose = [c for c in cands if len(c[1][1]) == len(argtypes) and all(
-            a == p or (a == INT and p == FLOAT) for a, p in zip(argtypes, c[1][1]))]
+            a == p or (a == INT and p == FLOAT) or (p == JSON and a in JSON_SCALARS and name in JSON_WRAPS)
+            for a, p in zip(argtypes, c[1][1]))]
         if loose:
             i, b = loose[0]
             return i, b[1], b[2]
         if quiet:
             return None
+        if name == "bool":
+            raise self.err("there is no bool(): compare instead, e.g. x != 0 (bool(j) converts a json value)", node)
         sigs = ", ".join("%s(%s)" % (name, ", ".join(TYPE_NAMES[p] for p in b[1])) for _i, b in cands)
         raise self.err("no %s() takes (%s); there is %s" % (name, ", ".join(TYPE_NAMES[a] for a in argtypes), sigs), node)
 
@@ -1223,7 +1589,9 @@ class Compiler:
                 if name in V.LOG_LEVELS:
                     raise self.err("to log, write %s \"message {value}\" without parentheses" % name, e)
                 if name == "bool":
-                    raise self.err("there is no bool(): compare instead, e.g. x != 0", e)
+                    raise self.err("bool() converts only json: compare instead, e.g. x != 0", e)
+                if name in ("append", "remove"):
+                    raise self.err("%s(...) is a statement: it changes a json variable and has no value" % name, e)
                 raise self.err("unknown function '%s' (declare host functions with 'extern %s(...)')" % (name, name), e)
             return ("BUILTIN", hit[0], hit[1], hit[2])
         if len(args) != argc:
@@ -1234,7 +1602,10 @@ class Compiler:
         kind, idx, ptypes, _ret = self.call_target(e)
         args = e.get("args") or []
         for i, (a, pt) in enumerate(zip(args, ptypes)):
-            self.expr(a, pt, "argument %d of %s() (%s):" % (i + 1, e["name"], TYPE_NAMES[pt]))
+            if pt == JSON and kind == "CALL":
+                self.json_value(a, "argument %d of %s() (json):" % (i + 1, e["name"]))
+            else:
+                self.expr(a, pt, "argument %d of %s() (%s):" % (i + 1, e["name"], TYPE_NAMES[pt]))
         saved = self.cur_node
         self.cur_node = node
         if idx == "identity":

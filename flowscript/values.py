@@ -22,8 +22,9 @@ from .intops import wrap
 INT, FLOAT, STR, TIME = 0, 1, 2, 3
 NONE_TYPE = 4                      # "returns nothing" in the extern table
 BOOL = 5                           # (image format 6)
-TYPE_NAMES = ["int", "float", "str", "time", "nothing", "bool"]
-TYPE_CODES = {"int": INT, "float": FLOAT, "str": STR, "time": TIME, "bool": BOOL}
+JSON = 6                           # (image format 7) null, bool, number, string, array, object
+TYPE_NAMES = ["int", "float", "str", "time", "nothing", "bool", "json"]
+TYPE_CODES = {"int": INT, "float": FLOAT, "str": STR, "time": TIME, "bool": BOOL, "json": JSON}
 
 DAY_MS = 86400000
 STR_BYTES = 1152                   # default memory for run-time strings (FS_STR_BYTES): 16 x 64 bytes
@@ -107,10 +108,14 @@ def type_of(v):
         return STR
     if isinstance(v, Time):
         return TIME
+    if v is None or type(v).__name__ in ("JArr", "JObj", "JText"):
+        return JSON
     raise TypeError("not a FlowScript value: %r" % (v,))
 
 
 def zero(t):
+    if t == JSON:
+        return None
     return False if t == BOOL else [0, 0.0, Str(b""), Time(0)][t]
 
 
@@ -473,6 +478,10 @@ def show(v):
         return quote(v.b)
     if t == BOOL:
         return "true" if v else "false"
+    if t == JSON:
+        from .jsonv import text, JText
+        b = v.b if isinstance(v, JText) else text(v)
+        return "".join(chr(c) if c < 0x80 else "\\x%02x" % c for c in b)
     return fmt_time(v.ms)
 
 
@@ -656,7 +665,7 @@ def fcompare(op, a, b):
 # ---- builtin functions --------------------------------------------------------------------
 # id -> (name, param types, return type). The ids are part of the bytecode (BUILTIN n);
 # c/flowscript.c has the same table. Overloads have their own id; the compiler picks one.
-I, F, S, T, B = INT, FLOAT, STR, TIME, BOOL
+I, F, S, T, B, J = INT, FLOAT, STR, TIME, BOOL, JSON
 BUILTINS = [
     ("float", (I,), F), ("float", (S,), F), ("float", (T,), F),
     ("int", (F,), I), ("int", (S,), I),
@@ -671,7 +680,12 @@ BUILTINS = [
     ("floor", (F,), F), ("ceil", (F,), F), ("round", (F,), F), ("sqrt", (F,), F),
     ("exp", (F,), F), ("log", (F,), F), ("pow", (F, F), F),
     ("int", (B,), I), ("str", (B,), S),                 # 37, 38 (image format 6)
+    # 39..49: json (image format 7)
+    ("has", (J, J), B), ("len", (J,), I), ("kind", (J,), S), ("get", (J, J, J), J),
+    ("keys", (J,), J), ("json_text", (J,), S), ("json_parse", (S,), J),
+    ("int", (J,), I), ("float", (J,), F), ("str", (J,), S), ("bool", (J,), B),
 ]
+JSON_BUILTINS = 39                   # ids from here on need image format 7
 BUILTIN_NAMES = sorted(set(b[0] for b in BUILTINS))
 IMPURE = {"now"}          # never folded at compile time
 # conversions that are the identity (no code): int(int), float(float), str(str), time(time)
@@ -831,6 +845,8 @@ def pack_value(v, string_index):
         return struct.pack("<Bd", FLOAT, v)
     if t == STR:
         return struct.pack("<Bq", STR, string_index(v.b))
+    if t == JSON:      # null, or 1 + the string holding its canonical text
+        return struct.pack("<Bq", JSON, 0 if v is None else 1 + string_index(v.b))
     return struct.pack("<Bq", TIME, v.ms)
 
 
@@ -846,6 +862,14 @@ def unpack_value(data, off, strings):
         return Str(strings[struct.unpack_from("<q", data, off + 1)[0]].encode("utf-8", "surrogateescape"))
     if t == TIME:
         return Time(struct.unpack_from("<q", data, off + 1)[0])
+    if t == JSON:
+        from .jsonv import JText
+        k = struct.unpack_from("<q", data, off + 1)[0]
+        if k == 0:
+            return None
+        if not 1 <= k <= len(strings):
+            raise ValueError("bad json initial value")
+        return JText(strings[k - 1].encode("utf-8", "surrogateescape"))
     raise ValueError("bad global type %d" % t)
 
 

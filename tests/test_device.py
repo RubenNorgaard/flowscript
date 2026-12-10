@@ -205,7 +205,7 @@ initial state main:
         self.dev.deploy(src, board="sim")
         self.assertEqual(self.dev.warnings, [])
         st = self.dev.status()
-        self.assertEqual(st["limits"], {"str_bytes": 8192})
+        self.assertEqual(st["limits"], {"mem_bytes": 8192})
         self.dev.params(word="0123456789")
         self.dev.send("sim button 1")
         self.dev.request("hello")

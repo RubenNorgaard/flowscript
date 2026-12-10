@@ -48,6 +48,10 @@ const FC = (function () {
       case "bool": return e.value ? "true" : "false";
       case "str": return JSON.stringify(e.value);
       case "name": return e.name;
+      case "null": return "null";
+      case "jarr": return "[" + (e.items || []).map(exprStr).join(", ") + "]";
+      case "jobj": return "{" + (e.entries || []).map(en => exprStr(en.key) + ": " + exprStr(en.value)).join(", ") + "}";
+      case "index": return (prec(e.obj) < ATOM ? "(" + exprStr(e.obj) + ")" : exprStr(e.obj)) + "[" + exprStr(e.key) + "]";
       case "call": case "callx": return e.name + "(" + (e.args || []).map(exprStr).join(", ") + ")";
       case "unary": {
         let s = exprStr(e.operand);
@@ -235,6 +239,7 @@ const FC = (function () {
   function stmtLayout(s) {
     switch (s.type) {
       case "assign": return nodeLayout(s, "proc", s.target + " = " + exprStr(s.value));
+      case "jset": return nodeLayout(s, "proc", s.target + s.keys.map(k => "[" + exprStr(k) + "]").join("") + " = " + exprStr(s.value));
       case "log": return nodeLayout(s, "io", s.level + " " + JSON.stringify(s.text), { cls: "log lv-" + s.level });
       case "massign": {
         const isFunc = (OPTS.funcs || new Set()).has(s.value.name);
@@ -243,7 +248,8 @@ const FC = (function () {
       case "local": return nodeLayout(s, "proc", (s.vtype || "int") + " " + s.name + (s.value ? " = " + exprStr(s.value) : ""));
       case "call": {
         const isFunc = (OPTS.funcs || new Set()).has(s.name);
-        return nodeLayout(s, isFunc ? "sub" : "io", exprStr(s));
+        const jsonOp = s.name === "append" || s.name === "remove";      // changes a json variable
+        return nodeLayout(s, isFunc ? "sub" : jsonOp ? "proc" : "io", exprStr(s));
       }
       case "goto": return nodeLayout(s, "goto", "⇒ " + s.state, { term: true, minW: 80 });
       case "return": {
@@ -256,6 +262,8 @@ const FC = (function () {
       case "comment": return nodeLayout({ id: s.id, line: s.line }, "note", s.text.split("\n")[0], { ids: [s.id] });
       case "if": return decision(s, 0);
       case "while": return whileLayout(s);
+      case "for": return whileLayout(Object.assign({}, s, {
+        cond: { id: s.id, type: "name", line: s.line, name: "for " + s.var + " in " + exprStr(s.iter) } }));
     }
     return nodeLayout(s, "proc", "? " + s.type);
   }
@@ -518,7 +526,7 @@ const FC = (function () {
     for (const s of stmts || []) {
       if (s.type === "goto") acc.push(s);
       if (s.type === "if") { s.branches.forEach((b) => gotosIn(b.body, acc)); gotosIn(s.else_body, acc); }
-      if (s.type === "while") gotosIn(s.body, acc);
+      if (s.type === "while" || s.type === "for") gotosIn(s.body, acc);
     }
     return acc;
   }

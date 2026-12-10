@@ -53,8 +53,9 @@ class _M:
             else:
                 exits.append((prev_no, "no"))
             return first, exits
-        if t == "while":
-            d = self.node("dec", "while " + expr_to_str(s["cond"]))
+        if t in ("while", "for"):
+            d = self.node("dec", ("while " + expr_to_str(s["cond"])) if t == "while"
+                          else "for %s in %s" % (s["var"], expr_to_str(s["iter"])))
             for p, lb in self.block(s["body"], d, funcs, "yes"):
                 self.edge(p, d, lb)
             return d, [(d, "no")]
@@ -65,6 +66,9 @@ class _M:
             return self.node("term", "return" + (" " + ", ".join(expr_to_str(v) for v in vs) if vs else "")), []
         if t == "assign":
             n = self.node("proc", "%s = %s" % (s["target"], expr_to_str(s["value"])))
+        elif t == "jset":
+            n = self.node("proc", "%s%s = %s" % (s["target"], "".join("[%s]" % expr_to_str(k) for k in s["keys"]),
+                                                 expr_to_str(s["value"])))
         elif t == "log":
             n = self.node("io", "%s %s" % (s["level"], s["text"]))
         elif t == "massign":
@@ -73,7 +77,8 @@ class _M:
         elif t == "local":
             n = self.node("proc", "%s %s" % (s.get("vtype") or "int", s["name"]) + (" = " + expr_to_str(s["value"]) if s.get("value") else ""))
         elif t == "call":
-            n = self.node("sub" if s["name"] in funcs else "io", expr_to_str(s))
+            n = self.node("sub" if s["name"] in funcs else
+                          "proc" if s["name"] in ("append", "remove") else "io", expr_to_str(s))
         elif t == "emit":
             n = self.node("emit", "raise_event " + s["event"])
         elif t == "start":

@@ -24,6 +24,7 @@ import struct
 import zlib
 
 from . import values as V
+from . import jsonv as J
 from .values import INT, FLOAT, STR, TIME, BOOL, NONE_TYPE, Str, Time
 
 __all__ = ["image_hash", "Replay", "read_frames", "SNAPSHOT_MAGIC"]
@@ -102,7 +103,10 @@ class Reader:
 
 
 def enc_value(t, v):
-    """A value of declared type t, without a type tag (frames)."""
+    """A value of declared type t, without a type tag (frames).  json: its canonical text."""
+    if t == V.JSON:
+        b = v.b if isinstance(v, J.JText) else J.text(v)
+        return varint(len(b)) + b
     if t == BOOL:
         return b"\x01" if v else b"\x00"
     if t == INT:
@@ -116,7 +120,9 @@ def enc_value(t, v):
 
 
 def dec_value(t, r):
-    """-> int, float, Time, bool, or bytes for a str."""
+    """-> int, float, Time, bool, bytes for a str, or JText for json."""
+    if t == V.JSON:
+        return J.JText(r.take(r.varint()))
     if t == BOOL:
         return r.byte() != 0
     if t == INT:
@@ -159,10 +165,13 @@ def snapshot(vm):
     out = bytearray(SNAPSHOT_MAGIC)
     out += struct.pack("<HIhH", SNAPSHOT_VERSION, vm.image_hash, -1 if vm.state is None else vm.state,
                        len(vm.globals))
-    for g in vm.globals:
-        t = V.type_of(g)
+    for i, g in enumerate(vm.globals):
+        t = vm.gdecl[i]
         out.append(t)
-        if t == BOOL:
+        if t == V.JSON:                              # canonical text
+            b = J.text(g)
+            out += struct.pack("<I", len(b)) + b
+        elif t == BOOL:
             out.append(1 if g else 0)
         elif t == INT:
             out += struct.pack("<i", g)
@@ -206,7 +215,9 @@ def restore(vm, data):
         t = r.byte()
         if t != V.type_of(vm.prog.globals[i]):
             raise ValueError("global %d has another type in the snapshot" % i)
-        if t == BOOL:
+        if t == V.JSON:
+            gl.append(J.JText(r.take(r.unpack("I"))))
+        elif t == BOOL:
             gl.append(r.byte() != 0)
         elif t == INT:
             gl.append(r.unpack("i"))
@@ -241,15 +252,23 @@ def restore(vm, data):
     if r.pos != len(data):
         raise ValueError("trailing bytes after the snapshot")
     if sum(V.str_cost(len(g)) for g in gl if isinstance(g, bytes)) > vm.str_bytes:
-        raise ValueError("the snapshot's strings do not fit in the string memory (FS_STR_BYTES)")
+        raise ValueError("the snapshot's strings do not fit in the VM's memory (FS_MEM_BYTES)")
     vm._reset(keep_params=False)              # the snapshot has the parameters' values too
-    for i, g in enumerate(gl):
-        if isinstance(g, bytes):
-            g = vm.alloc(g)                           # raises ValueFault 11/12 if it does not fit
-        vm.globals[i] = g
-    vm.state = None if state < 0 else state
-    vm.timers = timers
+    vm.state = None if state < 0 else state   # (as fs_restore: before the values, which may not fit)
     vm.started = True
+    for i, g in enumerate(gl):                # json globals are null until their turn comes
+        if isinstance(g, J.JText):
+            vm.globals[i] = None
+    for i, g in enumerate(gl):
+        try:
+            if isinstance(g, bytes):
+                g = vm.alloc(g)                       # raises ValueFault 11/12 if it does not fit
+            elif isinstance(g, J.JText):
+                g = J.Parser(vm, g.b, vm.json_depth).parse()
+        except V.ValueFault as f:
+            raise ValueError("the snapshot's values do not fit in memory (fault %d)" % f.code)
+        vm.globals[i] = g
+    vm.timers = timers
     if vm.on_timer:
         for i, t in enumerate(timers):
             if t[0]:
@@ -280,7 +299,7 @@ class Recorder:
             if fn is not None:
                 bits[i // 8] |= 1 << (i % 8)
         # then the parameters' values (globals 0..n-1), by their types
-        prm = b"".join(enc_value(V.type_of(v), v) for v in vm.globals[:len(vm.prog.param_info)])
+        prm = b"".join(enc_value(V.type_of(v), v) for v in vm.globals[:len(vm.prog.param_info)])  # (never json)
         return struct.pack("<IB", vm.image_hash, 1 if vm.on_timer else 0) + bytes(bits) + prm
 
     def start(self):

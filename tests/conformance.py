@@ -31,9 +31,9 @@ import tempfile
 
 # reduced runner -> feature flags (bytecode.FLAG_*) it leaves out
 VARIANTS = {"fsrun-nofloat": 2, "fsrun-notime-nostr": 4 | 8, "fsrun-notext": 16,
-            "fsrun-min": 2 | 4 | 8 | 16}
-# runners built with another string memory (FS_STR_BYTES) -> the same for the Python runner
-STR_VARIANTS = {"fsrun-tinystr": 256}
+            "fsrun-min": 2 | 4 | 8 | 16, "fsrun-nojson": 32}
+# runners built with another string memory (FS_MEM_BYTES) -> the same for the Python runner
+STR_VARIANTS = {"fsrun-tinystr": 256, "fsrun-bigmem": 16384}
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CDIR = os.path.join(ROOT, "c")
@@ -177,11 +177,11 @@ def main():
             for var in str_variants:
                 n = STR_VARIANTS[var]
                 trc, tout, _ = run([sys.executable, "-m", "flowscript", "run", fsb] + extra +
-                                   ["--str-bytes", str(n)])
+                                   ["--mem-bytes", str(n)])
                 crc, cout, cerr = run([os.path.join(CDIR, var), fsb] + extra)
                 if cout != tout or (trc == 0) != (crc == 0):
                     ok = False
-                    print("FAIL %s [%s] (python --str-bytes %d rc=%d, c rc=%d)" % (name, var, n, trc, crc))
+                    print("FAIL %s [%s] (python --mem-bytes %d rc=%d, c rc=%d)" % (name, var, n, trc, crc))
                     sys.stdout.writelines(difflib.unified_diff(
                         tout.splitlines(True), cout.splitlines(True), "python", var, n=2))
                     if cerr:

@@ -162,7 +162,7 @@ and anything without one is left alone:
 | `#FS:...` | device | an observation frame (SPEC 10.4/10.5), while observed |
 
 Requests: `hello` (`ok fsdev 1 BOARD loaded|empty NAME`), `status` (`run`, `board`,
-`limit str_bytes N` (the VM's string memory), `image HASH NAME SLOT`, `state`,
+`limit mem_bytes N` (the VM's memory for strings and json; older firmware: `str_bytes`), `image HASH NAME SLOT`, `state`,
 `param NAME VALUE`, `global I VALUE` (a value ends in `...` if the device had no heap to show it whole), `fault ...`, `stat ...`),
 `params NAME VALUE ...` (atomic, as on fsd; kept in the device's store), `start`, `stop`,
 `reset`, `post EVENT ARGS`, `observe on|off` (kept across reboots; a keyframe first; the

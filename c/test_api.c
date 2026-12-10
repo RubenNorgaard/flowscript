@@ -15,6 +15,9 @@
  * - parameters (test_api api.fsb params.fsb, from tests/api/params.fs): the accessors,
  *   fs_set_params and each way it rejects a change, reset keeping the values, the check
  *   routine's guard against instructions that would change the program
+ * - json (test_api api.fsb params.fsb json.fsb, from tests/api/json.fs): a json global
+ *   through fs_global / fs_format (also cut short), its text in an extern, faults 11 and
+ *   13 that leave the VM running, snapshot and restore, an image claiming format 6
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -160,9 +163,9 @@ static fs_value x_flood(fs_vm *vm, const fs_value *args, int argc, void *user)
 /* A text that can never fit in string memory: fault 12 */
 static const char *too_long(void)
 {
-    static char t[FS_STR_BYTES + 1];
-    memset(t, 'x', FS_STR_BYTES);
-    t[FS_STR_BYTES] = 0;
+    static char t[FS_MEM_BYTES + 1];
+    memset(t, 'x', FS_MEM_BYTES);
+    t[FS_MEM_BYTES] = 0;
     return t;
 }
 
@@ -298,6 +301,95 @@ static void test_params(const char *path)
     CHECK(poke_result == 99 && fs_param(&pvm, lo).as.i == 1);
 }
 
+#if FS_HAS_JSON
+static char said[4096];
+static fs_value x_say(fs_vm *vm, const fs_value *args, int argc, void *user)
+{
+    uint16_t n = 0;
+    const char *s = fs_str(vm, args[0], &n);
+    (void)argc; (void)user;
+    snprintf(said, sizeof(said), "%.*s", (int)n, s ? s : "");
+    return fs_int(0);
+}
+
+static void test_json(const char *path)
+{
+    static fs_vm jvm;
+    static uint8_t img[65536], bad[65536], snap[16384];
+    static char buf[8192], before[8192];
+    FILE *f = fopen(path, "rb");
+    size_t len;
+    int set, grow, bump, faults, n;
+    fs_value a;
+    if (!f) {
+        failures++;
+        printf("FAIL: cannot open %s\n", path);
+        return;
+    }
+    len = fread(img, 1, sizeof(img), f);
+    fclose(f);
+    memcpy(bad, img, len);
+    bad[4] = 6;                                   /* a json global in a format-6 image */
+    CHECK(fs_load(&jvm, bad, len) != FS_OK);
+    fs_set_callbacks(&jvm, NULL, on_fault, NULL);
+    CHECK(fs_load(&jvm, img, len) == FS_OK);
+    fs_bind(&jvm, "say", x_say);
+    set = fs_event_id(&jvm, "set");
+    grow = fs_event_id(&jvm, "grow");
+    bump = fs_event_id(&jvm, "bump");
+    fs_start(&jvm);
+    fs_run(&jvm, 10000);
+    CHECK(fs_global(&jvm, 0).type == FS_JSON);
+    n = fs_format(&jvm, fs_global(&jvm, 0), buf, sizeof(buf));
+    CHECK(n == 20 && strcmp(buf, "{\"n\":1,\"tags\":[\"a\"]}") == 0);
+    memset(buf, '#', 16);
+    CHECK(fs_format(&jvm, fs_global(&jvm, 0), buf, 8) == 20 && strcmp(buf, "{\"n\":1,") == 0);
+    CHECK(fs_format(&jvm, fs_global(&jvm, 0), buf, 1) == 20 && buf[0] == 0);
+
+    fs_post(&jvm, bump, NULL, 0);
+    fs_run(&jvm, 10000);
+    CHECK(strcmp(said, "{\"n\":2,\"tags\":[\"a\"]}") == 0);
+
+    faults = n_faults;                            /* bad text: fault 13, doc unchanged */
+    a = fs_cstr("[1, 2");
+    fs_post(&jvm, set, &a, 1);
+    fs_run(&jvm, 10000);
+    CHECK(n_faults == faults + 1 && last_fault == FS_FAULT_VALUE);
+    fs_format(&jvm, fs_global(&jvm, 0), buf, sizeof(buf));
+    CHECK(strcmp(buf, "{\"n\":2,\"tags\":[\"a\"]}") == 0);
+
+    a = fs_int(100000);                           /* out of memory part way: fault 11 */
+    fs_post(&jvm, grow, &a, 1);
+    fs_run(&jvm, 1000000);
+    CHECK(n_faults == faults + 2 && last_fault == FS_FAULT_NO_STRINGS);
+    fs_format(&jvm, fs_global(&jvm, 0), buf, sizeof(buf));
+    CHECK(strncmp(buf, "{\"n\":2,\"tags\":[\"a\",\"tag 0\",", 27) == 0 && buf[strlen(buf) - 1] == '}');
+    CHECK(fs_strings_in_use(&jvm) > 1);
+
+    n = fs_snapshot(&jvm, snap, sizeof(snap));    /* snapshot and restore keep the value */
+    CHECK(n > 0);
+    strcpy(before, buf);
+    a = fs_cstr("{\"other\": [true, null, 2.5]}");
+    fs_post(&jvm, set, &a, 1);
+    fs_run(&jvm, 10000);
+    fs_format(&jvm, fs_global(&jvm, 0), buf, sizeof(buf));
+    CHECK(strcmp(buf, "{\"other\":[true,null,2.5]}") == 0);
+    CHECK(fs_restore(&jvm, snap, (size_t)n) == FS_OK);
+    fs_format(&jvm, fs_global(&jvm, 0), buf, sizeof(buf));
+    CHECK(strcmp(buf, before) == 0);
+
+    a = fs_cstr("null");                          /* a json global may be null */
+    fs_post(&jvm, set, &a, 1);
+    fs_run(&jvm, 10000);
+    CHECK(fs_global(&jvm, 0).type == FS_NULL);
+    fs_format(&jvm, fs_global(&jvm, 0), buf, sizeof(buf));
+    CHECK(strcmp(buf, "null") == 0);
+    fs_reset(&jvm);                               /* reset: the initial value again */
+    fs_format(&jvm, fs_global(&jvm, 0), buf, sizeof(buf));
+    CHECK(strcmp(buf, "{\"n\":1,\"tags\":[\"a\"]}") == 0);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     static fs_vm vm;
@@ -309,8 +401,8 @@ int main(int argc, char **argv)
     a[0] = fs_int(11);
     a[1] = fs_int(22);
 
-    if (argc < 2 || argc > 3 || !(f = fopen(argv[1], "rb"))) {
-        fprintf(stderr, "usage: test_api api.fsb [params.fsb]\n");
+    if (argc < 2 || argc > 4 || !(f = fopen(argv[1], "rb"))) {
+        fprintf(stderr, "usage: test_api api.fsb [params.fsb [json.fsb]]\n");
         return 2;
     }
     len = fread(img, 1, sizeof(img), f);
@@ -453,7 +545,7 @@ int main(int argc, char **argv)
                 fs_run(&cvm, 1000000);
                 if (strcmp(fs_str(&cvm, fs_global(&cvm, global_index(&cvm, "last")), NULL), want) != 0)
                     bad++;
-                ok &= fs_str_bytes_used(&cvm) <= FS_STR_BYTES && cvm.faults == 0;
+                ok &= fs_str_bytes_used(&cvm) <= FS_MEM_BYTES && cvm.faults == 0;
             }
             CHECK(ok && bad == 0);
         }
@@ -560,8 +652,12 @@ int main(int argc, char **argv)
         fs_set_record_sink(&vm, NULL);
     }
 
-    if (argc == 3)
+    if (argc >= 3)
         test_params(argv[2]);
+#if FS_HAS_JSON
+    if (argc >= 4)
+        test_json(argv[3]);
+#endif
 
     if (failures) {
         printf("test_api: %d failures\n", failures);

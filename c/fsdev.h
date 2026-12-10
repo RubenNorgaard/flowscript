@@ -35,7 +35,7 @@ extern "C" {
                                    keyframe with all of string memory (a bigger one is dropped,
                                    with a '#FN frame-dropped BYTES' notice).  Taken from the
                                    heap only while observing. */
-#define FSDEV_FRAME_MAX (2 * FS_STR_BYTES + 4096)
+#define FSDEV_FRAME_MAX (2 * FS_MEM_BYTES + 4096)
 #endif
 
 typedef struct {

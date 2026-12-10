@@ -5,10 +5,12 @@ Behaviour is normative: the C VM (c/flowscript.c) must produce identical traces.
 
 import struct
 
-from .bytecode import Program, BY_CODE, OPERAND_SIZE, EV_BOOT, EV_ENTER, EV_EXIT, EV_PARAMS, FAULTS
+from .bytecode import Program, BY_CODE, OPERAND_SIZE, OPERAND_FMT, EV_BOOT, EV_ENTER, EV_EXIT, EV_PARAMS, FAULTS
 from .intops import wrap, DivZero
 from . import values as V
-from .values import INT, FLOAT, STR, TIME, BOOL, NONE_TYPE, Str, Time
+from .values import INT, FLOAT, STR, TIME, BOOL, JSON, NONE_TYPE, Str, Time
+from . import jsonv as J
+from .jsonv import JArr, JObj, JText
 from .blocks import compile_block
 
 STACK_SIZE = 64
@@ -79,7 +81,8 @@ class VM:
 
     def __init__(self, prog, externs=None, on_emit=None, on_fault=None, on_timer=None, on_log=None, record=None,
                  stack_size=STACK_SIZE, max_frames=MAX_FRAMES, queue_size=QUEUE_SIZE, budget=BUDGET,
-                 max_chain=MAX_CHAIN, str_bytes=None, clock=None, observe=None, str_slots=None, str_len=None):
+                 max_chain=MAX_CHAIN, str_bytes=None, clock=None, observe=None, str_slots=None, str_len=None,
+                 mem_bytes=None, json_depth=J.JSON_DEPTH):
         from . import record as R
         if isinstance(prog, (bytes, bytearray)):
             self.image_hash = R.image_hash(prog)
@@ -112,13 +115,17 @@ class VM:
         self.queue_size = queue_size
         self.budget = budget
         self.max_chain = max_chain
+        if mem_bytes is not None:
+            str_bytes = mem_bytes
         if str_bytes is None:                  # str_slots/str_len: the old settings (deprecated)
             str_bytes = (STR_BYTES if str_slots is None and str_len is None
                          else V.str_bytes_of(16 if str_slots is None else str_slots,
                                              64 if str_len is None else str_len))
         self.str_bytes = str_bytes
-        self.heap = {}            # run-time strings in string memory: id -> Str, oldest first
-        self.str_used = 0         # the memory they take (FS_STR_BYTES counts against this)
+        self.heap = {}            # run-time strings in memory: id -> Str, oldest first
+        self.str_used = 0         # the memory strings and containers take (FS_MEM_BYTES counts against this)
+        self.pins = []            # values an operation holds while it allocates (collector roots)
+        self.json_depth = json_depth
         self.clock = clock
         self.bound = []
         for ext in prog.externs:
@@ -129,6 +136,7 @@ class VM:
         self.started = False      # start() or restore() ran: a parameter change queues 'params'
         self.ret_value = 0        # what the last routine returned at its base frame (check routine)
         self.globals = list(prog.globals)
+        self.gdecl = [V.type_of(g) for g in prog.globals]   # each global's declared type
         self._reset()
         self.rec = R.Recorder(self, record) if record else None
         if observe:
@@ -174,6 +182,13 @@ class VM:
         self.faults = 0
         self.chain = 0            # dispatches since the VM was last idle
         self.collect()            # only the parameters' strings stay
+        for i, g in enumerate(self.globals):   # json globals: their initial text, parsed
+            if isinstance(g, JText):
+                self.globals[i] = None
+                try:                           # (one that does not fit starts as null)
+                    self.globals[i] = J.Parser(self, g.b, self.json_depth).parse()
+                except V.ValueFault:
+                    pass
 
     # -- host API ------------------------------------------------------------------
     def start(self):
@@ -295,7 +310,12 @@ class VM:
         if index < len(self.prog.param_info):
             raise ValueError("'%s' is a parameter: change it with set_params()" % self.prog.param_info[index][0])
         old = self.globals[index]
-        self.globals[index] = self.host_value(value, V.type_of(old))
+        if self.gdecl[index] == V.JSON:         # json: its text (parsed here) or a value
+            b = value.b if isinstance(value, JText) else value.encode() if isinstance(value, str) else value
+            new = J.Parser(self, bytes(b), self.json_depth).parse() if isinstance(b, (bytes, bytearray)) else b
+            self.globals[index] = new
+        else:
+            self.globals[index] = self.host_value(value, V.type_of(old))
         if self.obs:
             self.obs.changed(index, old, self.globals[index])
         if self.rec:
@@ -395,34 +415,62 @@ class VM:
         return r
 
     # -- strings -------------------------------------------------------------------------
-    def alloc(self, b):
-        """A new run-time string (SPEC 7.1). Raises ValueFault 12 (can never fit) or 11 (the
-        strings in use leave no room for it)."""
-        need = V.str_cost(len(b))
-        if len(b) > V.STR_MAX or need > self.str_bytes:
+    def alloc_block(self, need):
+        """Room for `need` bytes of memory (SPEC 7.1).  Raises ValueFault 12 (can never fit)
+        or 11 (what is in use leaves no room for it)."""
+        if need > self.str_bytes:
             raise V.ValueFault(V.STRING_TOO_LONG)
         if self.str_used + need > self.str_bytes:
             self.collect()
             if self.str_used + need > self.str_bytes:
                 raise V.ValueFault(V.OUT_OF_STRINGS)
+        self.str_used += need
+
+    def alloc(self, b):
+        """A new run-time string."""
+        if len(b) > V.STR_MAX:
+            raise V.ValueFault(V.STRING_TOO_LONG)
+        self.alloc_block(V.str_cost(len(b)))
         s = Str(b, True)
         self.heap[id(s)] = s
-        self.str_used += need
         return s
 
+    def new_container(self, is_array, cap):
+        self.alloc_block(J.block_cost(is_array, cap))
+        return JArr(cap) if is_array else JObj(cap)
+
+    @property
+    def mem_bytes(self):
+        return self.str_bytes
+
     def collect(self):
-        """Keep the run-time strings a global, the stack or the queue refers to; the memory in
-        use becomes exactly theirs (the C VM compacts)."""
-        live = set()
-        for v in self.globals + self.stack + list(self._roots):
-            if isinstance(v, Str) and v.rt:
-                live.add(id(v))
+        """Keep what a global, the stack, the queue (or an operation's pins) refers to; the
+        memory in use becomes exactly theirs (the C VM compacts)."""
+        live = {}
+
+        def mark(v):
+            t = type(v)
+            if t is Str:
+                if v.rt:
+                    live[id(v)] = V.str_cost(len(v.b))
+            elif t is JArr:
+                if id(v) not in live:
+                    live[id(v)] = J.cost(v)
+                    for x in v.items:
+                        mark(x)
+            elif t is JObj:
+                if id(v) not in live:
+                    live[id(v)] = J.cost(v)
+                    for k, x in v.d.values():
+                        mark(k)
+                        mark(x)
+        for v in self.globals + self.stack + list(self._roots) + self.pins:
+            mark(v)
         for _ev, args in self.queue:
             for v in args:
-                if isinstance(v, Str) and v.rt:
-                    live.add(id(v))
+                mark(v)
         self.heap = {k: s for k, s in self.heap.items() if k in live}
-        self.str_used = sum(V.str_cost(len(s.b)) for s in self.heap.values())
+        self.str_used = sum(live.values())
 
     def strings_in_use(self):
         """Run-time strings in string memory (until the next collection, also garbage)."""
@@ -706,12 +754,22 @@ class VM:
         elif kind == "i32":
             arg = struct.unpack_from("<i", code, pc + 1)[0]
             npc = pc + 5
+        elif kind in ("u16u8", "u8u8", "u8u16"):
+            arg = struct.unpack_from(OPERAND_FMT[kind], code, pc + 1)
+            npc = pc + 1 + OPERAND_SIZE[kind]
         d = (_FAST.get(op), name, arg, npc)     # the fast handler, or None: _execute_op
         self._decoded[pc] = d
         return d
 
     def _execute_op(self, name, arg, npc):
         push, pop = self.push, self.pop
+        if name in JSON_OPS:
+            if self.prog.format < 7:
+                raise Fault(5)
+            try:
+                return self.json_op(name, arg)
+            except V.ValueFault as f:
+                raise Fault(f.code)
 
         if name in ("PUSH", "PUSH8"):
             push(arg)
@@ -866,7 +924,7 @@ class VM:
             del self.stack[len(self.stack) - argc:]
             push(r)
         elif name == "BUILTIN":
-            if arg >= len(V.BUILTINS):
+            if arg >= len(V.BUILTINS) or (arg >= V.JSON_BUILTINS and self.prog.format < 7):
                 raise Fault(5)
             _bn, ptypes, _ret = V.BUILTINS[arg]
             argc = len(ptypes)
@@ -875,7 +933,10 @@ class VM:
             args = self.stack[len(self.stack) - argc:] if argc else []
             self.check_types(args, ptypes)
             try:
-                r = V.call_builtin(arg, args, self._now)
+                if arg >= V.JSON_BUILTINS:
+                    r = self.json_builtin(arg, args)
+                else:
+                    r = V.call_builtin(arg, args, self._now)
             except V.ValueFault as f:
                 raise Fault(f.code)
             if isinstance(r, bytes):
@@ -969,8 +1030,222 @@ class VM:
 
     def check_types(self, args, ptypes):
         for v, t in zip(args, ptypes):
-            if V.type_of(v) != t:
+            if t == JSON:
+                if not (J.is_json_scalar(v) or J.is_container(v)):
+                    raise Fault(10)
+            elif V.type_of(v) != t:
                 raise Fault(10)
+
+    # -- json ------------------------------------------------------------------------------
+    def json_builtin(self, idx, a):
+        if idx == 39:
+            return type(a[0]) is JObj and type(a[1]) is Str and a[1].b in a[0].d
+        if idx == 40:
+            v = a[0]
+            if type(v) is JArr:
+                return len(v.items)
+            if type(v) is JObj:
+                return len(v.d)
+            return len(v.b) if type(v) is Str else 0
+        if idx == 41:
+            return J.kind(a[0]).encode()
+        if idx == 42:
+            v = J.get(a[0], a[1])
+            return a[2] if v is None else v
+        if idx == 43:
+            return J.keys(self, a[0])
+        if idx == 44:
+            return J.text(a[0])
+        if idx == 45:
+            return J.Parser(self, a[0].b, self.json_depth).parse()
+        v = a[0]
+        t = type(v)
+        if idx == 46 and (t is int or t is float):
+            return v if t is int else V.float_to_int(v)
+        if idx == 47 and (t is int or t is float):
+            return float(v)
+        if idx == 48 and t is Str:
+            return v
+        if idx == 49 and t is bool:
+            return v
+        raise V.ValueFault(V.BAD_VALUE)
+
+    def json_op(self, name, arg):
+        st = self.stack
+        if name == "PUSHN":
+            self.push(None)
+        elif name in ("JARR", "JOBJ"):
+            if len(st) >= self.stack_size:
+                raise Fault(1)
+            st.append(self.new_container(name == "JARR", arg))
+        elif name == "JADD":
+            if len(st) < 2:
+                raise Fault(2)
+            c, v = st[-2], st[-1]
+            if type(c) is not JArr or not _is_json(v):
+                raise Fault(10)
+            if 1 + J.depth(v) > self.json_depth:
+                raise Fault(J.TOO_DEEP)
+            J.append(self, c, v)
+            st.pop()
+        elif name == "JPUT":
+            if len(st) < 3:
+                raise Fault(2)
+            c, k, v = st[-3], st[-2], st[-1]
+            if type(c) is not JObj or not _is_json(k) or not _is_json(v):
+                raise Fault(10)
+            if type(k) is not Str:
+                raise Fault(13)
+            if 1 + J.depth(v) > self.json_depth:
+                raise Fault(J.TOO_DEEP)
+            J.put(self, c, k, v)
+            del st[-2:]
+        elif name == "JGET":
+            if len(st) < 2:
+                raise Fault(2)
+            r = J.get(st[-2], st[-1])
+            del st[-2:]
+            st.append(r)
+        elif name == "JCOPY":
+            if not st:
+                raise Fault(2)
+            if J.is_container(st[-1]):
+                st[-1] = J.copy(self, st[-1])
+        elif name == "JEQ":
+            if len(st) < 2:
+                raise Fault(2)
+            a, b = st[-2], st[-1]
+            if not _is_json(a) or not _is_json(b):
+                raise Fault(10)
+            del st[-2:]
+            st.append(J.eq(a, b))
+        elif name == "JNEXT":
+            slot, target = arg
+            i = self.frames[-1][1] + slot
+            if i + 1 >= len(st):
+                raise Fault(5)
+            c, n = st[i], st[i + 1]
+            if type(n) is not int:
+                raise Fault(10)
+            if type(c) is JArr and n < len(c.items):
+                v = c.items[n]
+            elif type(c) is JObj and n < len(c.d):
+                v = list(c.d.values())[n][0]
+            else:
+                self.pc = target
+                return RUNNING
+            st[i + 1] = n + 1
+            self.push(v)
+        else:
+            self.json_path(name, arg)
+        return RUNNING
+
+    def json_path(self, name, arg):
+        """JSETG/JSETL, JAPPG/JAPPL, JREMG/JREML: change a json variable in place."""
+        slot, n = arg
+        st = self.stack
+        op = name[1:4]
+        argc = n + (0 if op == "REM" else 1)
+        if len(st) < argc:
+            raise Fault(2)
+        if name[-1] == "L":
+            idx = self.frames[-1][1] + slot
+            if idx >= len(st) - argc:
+                raise Fault(5)
+            get = lambda: st[idx]
+
+            def put(v):
+                st[idx] = v
+        else:
+            if slot >= len(self.globals):
+                raise Fault(5)
+            get = lambda: self.globals[slot]
+
+            def put(v):
+                old = self.globals[slot]
+                if self.obs:
+                    self.obs.changed(slot, old, v)
+                self.globals[slot] = v
+        keys = st[len(st) - argc:len(st) - argc + n]
+        v = st[-1]
+        if not all(_is_json(x) for x in st[len(st) - argc:]):
+            raise Fault(10)
+        if op == "SET":
+            if n == 0:
+                raise Fault(5)
+            if n + J.depth(v) > self.json_depth:
+                raise Fault(J.TOO_DEEP)
+        elif op == "APP":
+            if n + 1 + J.depth(v) > self.json_depth:
+                raise Fault(J.TOO_DEEP)
+        elif n == 0:
+            raise Fault(5)
+        walk = n - 1 if op in ("SET", "REM") else n
+        root = get()
+        if not J.is_container(root):
+            if op == "REM":
+                del st[len(st) - argc:]
+                return
+            nxt = keys[0] if walk or op == "SET" else None
+            if root is not None or (nxt is not None and type(nxt) is not Str):
+                raise Fault(13)
+            root = self.new_container(nxt is None, 0)
+            put(root)
+        c = root
+        for i in range(walk):
+            k = keys[i]
+            nxt = keys[i + 1] if i + 1 < n else None     # None: the array append() adds to
+            if type(c) is JObj and type(k) is Str:
+                e = c.d.get(k.b)
+                child = None if e is None else e[1]
+            elif type(c) is JArr and type(k) is int and 0 <= k < len(c.items):
+                e = True
+                child = c.items[k]
+            else:
+                if op == "REM":
+                    del st[len(st) - argc:]
+                    return
+                raise Fault(13)
+            if J.is_container(child):
+                c = child
+                continue
+            if op == "REM" or child is not None or (nxt is not None and type(nxt) is not Str):
+                if op == "REM":
+                    del st[len(st) - argc:]
+                    return
+                raise Fault(13)
+            if e is None:                      # a new key: room first, then the new container
+                J.room(self, c)
+                new = self.new_container(nxt is None, 0)
+                c.d[k.b] = [k, new]
+            else:                              # null becomes a container
+                new = self.new_container(nxt is None, 0)
+                if type(c) is JObj:
+                    c.d[k.b][1] = new
+                else:
+                    c.items[k] = new
+            c = new
+        if op == "SET":
+            k = keys[-1]
+            if type(c) is JObj and type(k) is Str:
+                J.put(self, c, k, v)
+            elif type(c) is JArr and type(k) is int and 0 <= k < len(c.items):
+                c.items[k] = v
+            else:
+                raise Fault(13)
+        elif op == "APP":
+            if type(c) is not JArr:
+                raise Fault(13)
+            J.append(self, c, v)
+        else:
+            k = keys[-1]
+            if type(c) is JObj and type(k) is Str:
+                c.d.pop(k.b, None)
+            elif type(c) is JArr and type(k) is int and 0 <= k < len(c.items):
+                del c.items[k]
+        if name[-1] == "G" and self.obs:
+            self.obs.changed(slot, root, root)
+        del st[len(st) - argc:]
 
     def alloc_or_fault(self, b):
         try:
@@ -981,6 +1256,14 @@ class VM:
     # -- introspection -----------------------------------------------------------------
     def state_name(self):
         return None if self.state is None else self.prog.states[self.state]
+
+
+JSON_OPS = {"PUSHN", "JARR", "JOBJ", "JADD", "JPUT", "JGET", "JCOPY", "JEQ", "JSETG", "JSETL",
+            "JAPPG", "JAPPL", "JREMG", "JREML", "JNEXT"}
+
+
+def _is_json(v):
+    return J.is_json_scalar(v) or J.is_container(v)
 
 
 BINOPS = {

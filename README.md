@@ -436,22 +436,41 @@ Blocks are defined by indentation, as in Python: a header line ends with `:` and
 body is indented below it (the formatter uses 2 spaces; tabs are rejected). `pass`
 marks an empty block. One statement per line, so every line is one flowchart node.
 
-Five types — `int` (int32), `float` (double), `bool` (`true`/`false`), `str`, `time` (UTC,
-ms) — checked at compile time, with int → float promotion and nothing else implicit
+Six types — `int` (int32), `float` (double), `bool` (`true`/`false`), `str`, `time` (UTC,
+ms) and `json` (below) — checked at compile time, with int → float promotion and nothing else implicit
 (conditions are bools: `if count != 0:`, and `int(b)` turns a bool into 1 or 0); built-in conversions
 (`int() float() str() time()`), string (`len substr find`), time (`now date year … weekday`)
 and math functions (`abs min max floor ceil round sqrt exp log pow`). Statements:
 Settings come in as parameters (`param`, with `require` rules; see above).
-`if/elif/else`, `while`, `goto_state`, `raise_event`, `start/stop`, `return`, log messages
+`if/elif/else`, `while`, `for`, `goto_state`, `raise_event`, `start/stop`, `return`, log messages
 (`warning "x is {x}"`: the host gets a template and the values, so they work in every build), functions
 (with several results: `a, b = f(x)`),
 and the operators `or xor and not == != < <= > >= | ^ & << >> + - * / % ~`. That is the
 whole language. See [SPEC.md](https://github.com/RubenNorgaard/flowscript/blob/main/SPEC.md) for the exact semantics and the bytecode format.
 
-Strings made at run time share one block of string memory inside the VM (`FS_STR_BYTES`,
-default 1152 bytes; 8 KB on the ESP32 boards): any length and any number of them, as long
-as the strings in use fit. When it is full, the VM reclaims the strings nothing refers to
-and compacts the rest. There is no heap, and running out is a fault like any other. `examples/pct_pid.fs` is a
+A `json` value holds structured data: null, bools, numbers, strings, arrays and objects.
+
+```flowscript
+json reading = {"device": "d1", "temp": temp, "tags": ["garden"], "meta": {}}
+reading["meta"]["owner"] = name         # missing objects on the way are created
+append(reading["tags"], "outside")
+for tag in reading["tags"]:             # a for loop: entries of an array, keys of an object
+  info "tag {tag}"
+float t = float(reading["temp"])        # out of json it is explicit
+json reply = json_parse(text)           # and json_text(reading) gives its text
+if reply["status"]["code"] == 200:      # a missing key gives null, so this is safe
+  info "accepted"
+```
+
+json values are values, not references: `b = a` copies, so changing `b` never changes
+`a`. They compare deeply with `==`, and `has get keys kind len remove` work on them (SPEC
+3.3).
+
+Strings and json values made at run time share one block of memory inside the VM
+(`FS_MEM_BYTES`, default 1152 bytes; 8 KB on the ESP32 boards; `FS_STR_BYTES` before 0.15):
+any size and any number of them, as long as the ones in use fit. When it is full, the VM
+reclaims what nothing refers to and compacts the rest. There is no heap, and running out
+is a fault like any other. `examples/pct_pid.fs` is a
 larger program (a PID-steered market-making controller) using floats and times.
 
 | Statement | Flowchart symbol |
@@ -463,7 +482,7 @@ larger program (a PID-steered market-making controller) using floats and times.
 | `extern_fn(…)` | I/O (parallelogram) |
 | `func_name(…)` | predefined process (double-sided rectangle) |
 | `if` / `elif` / `else` | decision (diamond) fed by a logic-gate tree |
-| `while` | decision with a back edge |
+| `while`, `for` | decision with a back edge |
 | `and` `or` `xor` `not` | AND / OR / XOR / NOT gates |
 | `goto_state S` | state transition (red terminator) |
 | `raise_event E` | signal (flag) |
@@ -623,6 +642,10 @@ Like every VM call, `fs_timer_expired` and `fs_run` must not interrupt a running
 A timer belongs to the state whose handler started it and stops automatically when
 that state is left; in this mode the VM then calls `on_timer(..., start = 0, ...)`.
 
+A json global reads as an `FS_JSON` value (`FS_NULL` for null) through `fs_global()`, and
+`fs_format()` writes its text; a script hands json to an extern as text with
+`json_text()`. (json in extern and event signatures is planned.)
+
 See [`c/flowscript.h`](https://github.com/RubenNorgaard/flowscript/blob/main/c/flowscript.h) for the full API and `c/fsrun.c` for a complete
 host. The loader validates the whole image and every run-time operand, faults abort only
 the current handler, each handler has an instruction budget, and a script that keeps
@@ -669,17 +692,18 @@ tests/                  unit tests, round-trip tests, C/Python conformance, fuzz
 python3 -m unittest discover -s tests     # compiler, VM, round trip
 cd c && make test                         # C API test + C/Python conformance (normal, ASan/UBSan,
                                           #   and the reduced FS_NO_* builds)
-cd c && make fuzz                         # corrupt-image fuzzing against the ASan build
+cd c && make fuzz                         # corrupt-image fuzzing against the ASan build, and
+                                          #   json_parse in C against Python (tests/fuzz_json.py)
 python3 tests/fuzz_c.py --runner fsrun-min  # ... or against a reduced build
 python3 c/codesize.py                     # VM code size for every switch combination
 cd c && make size                         # code size of the VM
 ```
 
-C VM footprint (default sizes): **about 20 KB** of code for Cortex-M4 (`-Os`, Thumb-2,
-what a `--gc-sections` link keeps, measured with `c/codesize.py`; v1, ints only, was
-6.6 KB), plus the C library's double-precision routines (soft-float on a Cortex-M4) and
-`floor ceil sqrt exp log pow fmod`; no data/bss of its own; a `fs_vm` struct of 6,320
-bytes RAM on a 32-bit target with the default `FS_*` macros in `flowscript.h`. Most of
+C VM footprint (default sizes): **about 34 KB** of code for Cortex-M4, or 23 KB without
+json (`FS_NO_JSON`) (`-Os`, Thumb-2, what a `--gc-sections` link keeps, measured with
+`c/codesize.py`; v1, ints only, was 6.6 KB), plus the C library's double-precision routines
+(soft-float on a Cortex-M4) and `floor ceil sqrt exp log pow fmod`; no data/bss of its own;
+a `fs_vm` struct of 6,360 bytes RAM on a 32-bit target with the default `FS_*` macros in `flowscript.h`. Most of
 that is headroom: see below. Build with `-ffp-contract=off` (fused multiply-add would
 change float results) and link `-lm`.
 
@@ -698,6 +722,11 @@ Define these when building the C VM to leave out what your programs never use:
 | `FS_NO_TIME` | `time` values, `now()` and the date built-ins | `start t every 30s` (timers are not times) |
 | `FS_NO_STR` | strings made at run time: `+` on strings, `str()`, `substr()`, `str` results and event arguments from the host, the string memory | string literals, e.g. `log("started", 3)`, `len()` and `find()` on them |
 | `FS_NO_TEXT` | text conversion of floats and times in scripts: `str(float)`, `str(time)`, `float("...")`, `time("...")` | both types and all their arithmetic; `int` to and from text |
+| `FS_NO_JSON` | `json` values (image format 7): about 11 KB of code (also left out by `FS_NO_STR`) | everything else |
+
+`FS_MEM_BYTES` sets the memory for strings and json (at most 131068) and `FS_JSON_DEPTH`
+(default 16) how deeply json may nest; the C VM's stack use while it copies, compares or
+writes json grows with it.
 
 The compiler records in the image which of these a program needs, and `fs_load()`
 refuses an image that needs a left-out feature with `FS_ERR_FEATURE`, so a mismatch
@@ -711,22 +740,23 @@ them should link with `-ffunction-sections -Wl,--gc-sections`, so they and, with
 
 | Switches | VM code (Cortex-M4 `-Os`) | with `FS_NO_RECORD` | RAM per stored value |
 |---|---|---|---|
-| none | 20.5 KB + soft-float and libm | 17.4 KB | 9 bytes |
-| `FS_NO_STR` | 17.9 KB + soft-float and libm | 15.1 KB | 9 bytes |
-| `FS_NO_TEXT` | 17.3 KB + soft-float and libm | 14.3 KB | 9 bytes |
-| `FS_NO_STR FS_NO_TEXT` (e.g. `pct_pid`) | 15.9 KB + soft-float and libm | 13.1 KB | 9 bytes |
-| `FS_NO_TIME` | 17.1 KB + soft-float and libm | 14.3 KB | 9 bytes |
-| `FS_NO_FLOAT` | 17.8 KB | 15.0 KB | 9 bytes |
-| `FS_NO_FLOAT FS_NO_TIME` | 13.4 KB | 10.8 KB | 5 bytes |
-| `FS_NO_FLOAT FS_NO_TIME FS_NO_STR FS_NO_TEXT` (e.g. the GPS tracker) | 12.2 KB | **9.7 KB**, needing only `memcpy memset memcmp strlen` | 5 bytes |
+| none | 33.8 KB + soft-float and libm | 31.1 KB | 9 bytes |
+| `FS_NO_JSON` | 22.7 KB + soft-float and libm | 19.7 KB | 9 bytes |
+| `FS_NO_STR` (no json either) | 18.9 KB + soft-float and libm | 16.0 KB | 9 bytes |
+| `FS_NO_TEXT FS_NO_JSON` | 19.6 KB + soft-float and libm | 16.6 KB | 9 bytes |
+| `FS_NO_STR FS_NO_TEXT` (e.g. `pct_pid`) | 16.9 KB + soft-float and libm | 14.0 KB | 9 bytes |
+| `FS_NO_TIME FS_NO_JSON` | 19.3 KB + soft-float and libm | 16.5 KB | 9 bytes |
+| `FS_NO_FLOAT FS_NO_JSON` | 20.0 KB | 17.1 KB | 9 bytes |
+| `FS_NO_FLOAT FS_NO_TIME FS_NO_JSON` | 15.5 KB | 12.8 KB | 5 bytes |
+| `FS_NO_FLOAT FS_NO_TIME FS_NO_STR FS_NO_TEXT` (e.g. the GPS tracker) | 13.1 KB | **10.6 KB**, needing only `memcpy memset memcmp strlen` | 5 bytes |
 
 Monitor mode (`fs_set_observe_sink`, SPEC 10.5) adds about 2.8 KB to the recording
 builds, and only when the firmware calls it; parameter changes (`fs_set_params` and the
-`fs_param_*` functions) about 1.6 KB, likewise. `python3 c/codesize.py` prints all 32
+`fs_param_*` functions) about 1.9 KB, likewise. `python3 c/codesize.py` prints all 64
 combinations (`--observe`: with monitor mode, `--params`: with parameter changes). Every combination compiles
-warning-free (`make switches`), and the conformance test runs each program on four
+warning-free (`make switches`), and the conformance test runs each program on five
 reduced builds, checking identical traces where the program is allowed and a refusal
-where it is not.
+where it is not, and on builds with 256 bytes and 16 KB of memory.
 
 ## Optimizing size
 
@@ -740,12 +770,12 @@ debugger's bytecode pane) shows the three budgets separately:
   settings this program runs with. Stack and call depth come from a worst-case analysis of
   the bytecode; the report prints ready-to-use `-D` build flags, including the feature
   switches. For the GPS example that is 440 bytes instead of 6,360: it uses no floats,
-  times or run-time strings, so those switches apply, a stored value is 5 bytes and
-  there is no string memory. These settings are also load-time limits, so size them
+  times, run-time strings or json, so those switches apply, a stored value is 5 bytes and
+  there is no memory for strings. These settings are also load-time limits, so size them
   for the largest program you plan to download. Recursion has no static bound and keeps
   the defaults.
 * **C VM code**: independent of the program, but set by the feature switches: about
-  20.5 KB with everything, 9.7 KB with the smallest set without recording (see the table above).
+  33.8 KB with everything, 10.6 KB with the smallest set without recording (see the table above).
 
 It also lists concrete savings: unused externs, functions, events, timers and globals,
 globals that could be constants, the cost of names, and the debug section (`-g`).

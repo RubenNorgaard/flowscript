@@ -62,13 +62,14 @@ const Edit = (function () {
     for (let i = 1; ; i++) if (!used.has(base + i)) return base + i;
   }
 
-  const TYPES = ["int", "float", "bool", "str", "time"];
+  const TYPES = ["int", "float", "bool", "str", "time", "json"];
   // a literal of the zero value of a type, for new call/raise_event arguments
   function zeroOf(t) {
     if (t === "float") return { id: nid(), type: "num", line: 0, value: 0, text: "0.0" };
     if (t === "bool") return boolE(false);
     if (t === "str") return { id: nid(), type: "str", line: 0, value: "" };
     if (t === "time") return { id: nid(), type: "callx", line: 0, name: "time", args: [1970, 1, 1].map((v) => ({ id: nid(), type: "num", line: 0, value: v, text: String(v) })) };
+    if (t === "json") return { id: nid(), type: "null", line: 0 };
     return num(0);
   }
   const zeros = (d) => (d.params || []).map((_, i) => zeroOf((d.ptypes || [])[i] || "int"));
@@ -87,6 +88,10 @@ const Edit = (function () {
       }
       case "if": return Object.assign(base, { branches: [{ cond: boolE(true), body: [] }], else_body: null });
       case "while": return Object.assign(base, { cond: boolE(false), body: [] });
+      case "for": {
+        const j = vars.find((v) => v.vtype === "json");
+        return Object.assign(base, { var: uniqueName("item"), iter: j ? { id: nid(), type: "name", line: 0, name: j.name } : { id: nid(), type: "jarr", line: 0, items: [] }, body: [] });
+      }
       case "goto": return Object.assign(base, { state: states.length ? states[0].name : "somewhere" });
       case "emit": { const e = events[0]; return Object.assign(base, { event: e ? e.name : "something", args: e ? zeros(e) : [] }); }
       case "start": return Object.assign(base, { timer: timers.length ? timers[0].name : "t", every: false, ms: { id: nid(), type: "num", line: 0, value: 1000, text: "1s" } });
@@ -99,7 +104,7 @@ const Edit = (function () {
 
   const STMT_MENU = [
     ["assign", "Process", "x = value"], ["local", "Local variable", "int tmp = 0"], ["call", "Call (I/O / sub-process)", "f(args)"],
-    ["if", "Decision", "if … else"], ["while", "Loop", "while …"], ["goto", "State transition", "goto_state S"],
+    ["if", "Decision", "if … else"], ["while", "Loop", "while …"], ["for", "Loop over json", "for x in j"], ["goto", "State transition", "goto_state S"],
     ["emit", "Raise event", "raise_event E"], ["start", "Start timer", "start T 1s"], ["stop", "Stop timer", "stop T"],
     ["return", "End / return", "return"], ["log", "Log a message", 'info "x is {x}"'], ["comment", "Annotation", "# note"],
   ];
@@ -238,6 +243,8 @@ const Edit = (function () {
         n.branches.forEach((b, i) => f.push(field((i ? "elif" : "if") + " condition", "cond" + i, S(b.cond))));
         break;
       case "while": title = "Loop"; f.push(field("while condition", "cond", S(n.cond))); break;
+      case "for": title = "Loop over json"; f.push(field("loop variable (a new name)", "var", n.var), field("goes over (a json array or object)", "iter", S(n.iter))); break;
+      case "jset": title = "Process (json path assignment)"; f.push(field("json variable", "target", n.target), field("keys, comma separated (e.g. \"zones\", 0)", "keys", listStr(n.keys)), field("value", "value", S(n.value))); break;
       case "goto": title = "State transition"; f.push(field("target state", "state", n.state, "select", states.includes(n.state) ? states : [n.state].concat(states))); break;
       case "emit": title = "Raise event"; f.push(field("event", "event", n.event, "select", events.includes(n.event) ? events : [n.event].concat(events)), field("arguments", "args", listStr(n.args))); break;
       case "start": title = "Start timer"; f.push(field("timer", "timer", n.timer, "select", timers.includes(n.timer) ? timers : [n.timer].concat(timers)), field("milliseconds (e.g. 500ms, 30s, 5min)", "ms", S(n.ms)), field("periodic (every)", "every", n.every, "check")); break;
@@ -271,14 +278,14 @@ const Edit = (function () {
           f.push(field("operand for AND / OR / XOR", "operand", "true"));
         }
     }
-    if (["assign", "massign", "log", "local", "call", "if", "while", "goto", "emit", "start", "stop", "return", "on", "func", "state", "extern", "event", "timer", "const", "param", "require", "var"].includes(n.type)) {
+    if (["assign", "jset", "for", "massign", "log", "local", "call", "if", "while", "goto", "emit", "start", "stop", "return", "on", "func", "state", "extern", "event", "timer", "const", "param", "require", "var"].includes(n.type)) {
       f.push(field("annotation (note)", "note", n.note || "", "area"));
     }
     return { title, html: f.join("") };
   }
 
   function isExpr(n) { return ["binary", "unary", "num", "name", "callx", "bool", "str"].includes(n.type); }
-  function isStmt(n) { return ["assign", "massign", "log", "local", "call", "if", "while", "goto", "emit", "start", "stop", "return", "comment"].includes(n.type); }
+  function isStmt(n) { return ["assign", "jset", "for", "massign", "log", "local", "call", "if", "while", "goto", "emit", "start", "stop", "return", "comment"].includes(n.type); }
 
   function select(id, branch) {
     reindex();
@@ -374,11 +381,13 @@ const Edit = (function () {
     if (!t) return [];
     // split on top-level commas
     const parts = [];
-    let depth = 0, cur = "", inStr = false;
+    let depth = 0, cur = "", inStr = false, esc = false;
     for (const ch of t) {
-      if (ch === '"') inStr = !inStr;
-      if (!inStr && ch === "(") depth++;
-      if (!inStr && ch === ")") depth--;
+      if (inStr) {
+        if (esc) esc = false; else if (ch === "\\") esc = true; else if (ch === '"') inStr = false;
+      } else if (ch === '"') inStr = true;
+      else if ("([{".includes(ch)) depth++;
+      else if (")]}".includes(ch)) depth--;
       if (!inStr && ch === "," && depth === 0) { parts.push(cur); cur = ""; } else cur += ch;
     }
     parts.push(cur);
@@ -407,6 +416,14 @@ const Edit = (function () {
         break;
       }
       case "while": n.cond = (await exprs({ cond: val("cond") })).cond; break;
+      case "for": n.var = checkName(val("var").trim()); n.iter = (await exprs({ iter: val("iter") })).iter; break;
+      case "jset": {
+        n.target = checkName(val("target").trim(), "variable");
+        n.keys = await exprList(val("keys"));
+        if (!n.keys.length) throw new Error("a path assignment needs at least one key, e.g. \"name\"");
+        n.value = (await exprs({ value: val("value") })).value;
+        break;
+      }
       case "goto": n.state = val("state"); break;
       case "emit": n.event = val("event"); n.args = await exprList(val("args")); break;
       case "start": n.timer = val("timer"); n.every = !!val("every"); n.ms = (await exprs({ ms: val("ms") })).ms; break;

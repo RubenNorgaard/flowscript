@@ -20,6 +20,7 @@ from ..compiler import compile_ast
 from ..bytecode import disassemble, FAULTS
 from ..vm import VM, IDLE, DISPATCHED, RUNNING, DONE, FAULT
 from .. import values as V
+from .. import jsonv as J
 
 
 def jv(v):
@@ -27,6 +28,8 @@ def jv(v):
     (floats can be nan/inf, which JSON can't carry)."""
     if isinstance(v, int) and not isinstance(v, bool):
         return v
+    if v is None or isinstance(v, (J.JArr, J.JObj)):       # json: its text, editable as is
+        return J.text(v).decode("utf-8", "replace")
     try:
         return V.show(v)
     except TypeError:
@@ -476,10 +479,11 @@ def make_handler(session, lock):
                 return {"ok": True}
             if route == "/api/vm/set_global":
                 idx = s.prog.global_names.index(body["name"])
-                t = V.type_of(s.vm.globals[idx])
+                t = s.vm.gdecl[idx]
                 from ..vm import ParamError
                 try:
-                    v = V.parse_literal(t, str(body["value"]))
+                    v = (str(body["value"]) if t == V.JSON      # json: set_global parses the text
+                         else V.parse_literal(t, str(body["value"])))
                     v = v.b if isinstance(v, V.Str) else v
                     if idx < len(s.prog.param_info):    # a parameter: a change, through its range and rules
                         s.vm.set_params([(idx, v)])
@@ -488,7 +492,10 @@ def make_handler(session, lock):
                         s.vm.set_global(idx, v)
                 except ParamError as e:
                     s.add_log("fault", "%s: change rejected: %s" % (body["name"], e.message))
-                except (ValueError, V.ValueFault) as e:
+                except V.ValueFault as e:
+                    s.add_log("fault", "%s: %r is not a %s value (fault %d: %s)" % (
+                        body["name"], body["value"], V.TYPE_NAMES[t], e.code, FAULTS.get(e.code, "")))
+                except ValueError as e:
                     s.add_log("fault", "%s: %r is not a %s value (%s)" % (body["name"], body["value"], V.TYPE_NAMES[t], e))
                 return {"snapshot": s.snapshot("edited")}
             raise ValueError("unknown route %s" % route)

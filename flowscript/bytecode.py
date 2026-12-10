@@ -9,7 +9,7 @@ from collections import namedtuple
 from .values import pack_value, unpack_value, TYPE_NAMES, NONE_TYPE, BOOL, show, BUILTINS, type_of
 
 MAGIC = b"FSB1"
-FORMAT_VERSION = 6
+FORMAT_VERSION = 7   # 7: json (an image without json is still written as format 6)
 OLDEST_FORMAT = 5    # format 5 (before bool): comparisons and logic give int 0/1
 HEADER_SIZE = 40
 FLAG_DEBUG = 1
@@ -19,9 +19,11 @@ FLAG_FLOAT = 2       # float values
 FLAG_TIME = 4        # time values
 FLAG_STR = 8         # strings made at run time (string memory); literals need no flag
 FLAG_TEXT = 16       # text conversion of floats/times: str(float), str(time), float(s), time(s)
+FLAG_JSON = 32       # json values (image format 7); needs run-time strings too
 FEATURES = [(FLAG_FLOAT, "float", "FS_NO_FLOAT"), (FLAG_TIME, "time", "FS_NO_TIME"),
             (FLAG_STR, "run-time strings", "FS_NO_STR"),
-            (FLAG_TEXT, "float/time text conversion", "FS_NO_TEXT")]
+            (FLAG_TEXT, "float/time text conversion", "FS_NO_TEXT"),
+            (FLAG_JSON, "json", "FS_NO_JSON")]
 TEXT_BUILTINS = (1, 6, 7, 8)   # float(str), str(float), str(time), time(str)
 NONE16 = 0xFFFF
 
@@ -48,16 +50,26 @@ OPCODES = {
     "TEVERY": (0x63, "u16"), "TSTOP": (0x64, "u16"),
     # log statements: u16 = the message template (a string); its '{}' slots say how many values
     "LOGD": (0x65, "u16"), "LOGI": (0x66, "u16"), "LOGW": (0x67, "u16"), "LOGE": (0x68, "u16"),
+    # json (image format 7)
+    "PUSHN": (0x70, None), "JARR": (0x71, "u16"), "JOBJ": (0x72, "u16"), "JADD": (0x73, None),
+    "JPUT": (0x74, None), "JGET": (0x75, None), "JCOPY": (0x76, None), "JEQ": (0x77, None),
+    "JSETG": (0x78, "u16u8"), "JSETL": (0x79, "u8u8"), "JAPPG": (0x7A, "u16u8"),
+    "JAPPL": (0x7B, "u8u8"), "JREMG": (0x7C, "u16u8"), "JREML": (0x7D, "u8u8"),
+    "JNEXT": (0x7E, "u8u16"),
 }
+JSON_OPCODES = range(0x70, 0x7F)
 BY_CODE = {code: (name, kind) for name, (code, kind) in OPCODES.items()}
-OPERAND_SIZE = {None: 0, "i8": 1, "u8": 1, "u16": 2, "i32": 4, "f64": 8, "i64": 8}
-OPERAND_FMT = {"i8": "<b", "u8": "<B", "u16": "<H", "i32": "<i", "f64": "<d", "i64": "<q"}
+OPERAND_SIZE = {None: 0, "i8": 1, "u8": 1, "u16": 2, "i32": 4, "f64": 8, "i64": 8,
+                "u16u8": 3, "u8u8": 2, "u8u16": 3}
+OPERAND_FMT = {"i8": "<b", "u8": "<B", "u16": "<H", "i32": "<i", "f64": "<d", "i64": "<q",
+               "u16u8": "<HB", "u8u8": "<BB", "u8u16": "<BH"}
 
 FAULTS = {
     1: "stack overflow", 2: "stack underflow", 3: "division by zero",
     4: "instruction budget exceeded", 5: "bad opcode", 6: "call depth exceeded",
     7: "event queue full", 8: "unbound extern", 9: "dispatch chain limit (script never idle)",
-    10: "type mismatch", 11: "out of string memory", 12: "string too long", 13: "invalid value",
+    10: "type mismatch", 11: "out of memory", 12: "too large for memory", 13: "invalid value",
+    14: "json nested too deeply",
 }
 
 
@@ -246,8 +258,12 @@ class Program:
         for s in strings:
             b = s.encode("utf-8", "surrogateescape")
             strs += struct.pack("<H", len(b)) + b + b"\x00"
+        feats = features(self)
+        fmt = self.format
+        if fmt >= 6:                 # json needs format 7; without it the image stays format 6
+            fmt = 7 if feats & FLAG_JSON else 6
         header = MAGIC + struct.pack(
-            "<HHHHHHHHHHHHIHHHH", self.format, (FLAG_DEBUG if debug else 0) | features(self), name_idx,
+            "<HHHHHHHHHHHHIHHHH", fmt, (FLAG_DEBUG if debug else 0) | feats, name_idx,
             self.version & 0xFFFF, len(strings), len(self.globals), len(self.externs),
             len(self.events), len(self.states), len(self.timers), len(self.funcs),
             len(self.handlers), len(self.code), len(self.param_info), len(self.rules),
@@ -347,7 +363,7 @@ def features(prog):
     Every value of those kinds starts at a typed declaration (global, extern, event),
     a typed constant push, CONCAT or a built-in, so scanning them is exact.
     """
-    from .values import FLOAT, TIME, STR, type_of
+    from .values import FLOAT, TIME, STR, JSON, type_of
     need = set()
     for v in prog.globals:
         need.add(type_of(v))
@@ -366,6 +382,8 @@ def features(prog):
             name, val, size = decode(prog.code, pc)
         except struct.error:                    # a cut-off operand (hand-made code): stop here
             break
+        if code_json(name, val):
+            need.add("json")
         if name == "PUSHF":
             need.add(FLOAT)
         elif name == "PUSHT":
@@ -381,8 +399,18 @@ def features(prog):
             if val in TEXT_BUILTINS:
                 need.add("text")
         pc += size
+    if JSON in need:
+        need.add("json")
+    if "json" in need:
+        need.add("str-result")              # json_parse, json_text, kind() make strings
     return ((FLAG_FLOAT if FLOAT in need else 0) | (FLAG_TIME if TIME in need else 0) |
-            (FLAG_STR if "str-result" in need else 0) | (FLAG_TEXT if "text" in need else 0))
+            (FLAG_STR if "str-result" in need else 0) | (FLAG_TEXT if "text" in need else 0) |
+            (FLAG_JSON if "json" in need else 0))
+
+
+def code_json(name, val):
+    return OPCODES.get(name, (0,))[0] in JSON_OPCODES or (
+        name == "BUILTIN" and isinstance(val, int) and val >= 39)
 
 
 def decode(code, pc):
@@ -393,8 +421,8 @@ def decode(code, pc):
     name, kind = BY_CODE[op]
     if kind is None:
         return (name, None, 1)
-    (val,) = struct.unpack_from(OPERAND_FMT[kind], code, pc + 1)
-    return (name, val, 1 + OPERAND_SIZE[kind])
+    val = struct.unpack_from(OPERAND_FMT[kind], code, pc + 1)
+    return (name, val[0] if len(val) == 1 else val, 1 + OPERAND_SIZE[kind])
 
 
 def operand_comment(prog, name, val, local_names=None):

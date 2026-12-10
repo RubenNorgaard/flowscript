@@ -16,5 +16,5 @@ idf_component_register(
 
 target_compile_definitions(${COMPONENT_LIB} PUBLIC
     FS_MAX_PARAMS=${CONFIG_FLOWSCRIPT_MAX_PARAMS}
-    FS_STR_BYTES=${CONFIG_FLOWSCRIPT_STR_BYTES})
+    FS_MEM_BYTES=${CONFIG_FLOWSCRIPT_MEM_BYTES})
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-unused-function)

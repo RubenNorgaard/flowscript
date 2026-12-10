@@ -210,9 +210,9 @@ class Parser:
                     if typed:
                         if not self.is_type():
                             if self.tok.kind == "NAME":
-                                raise self.error("give the parameter a type: 'int %s' (int, float, str or time)"
+                                raise self.error("give the parameter a type: 'int %s' (int, float, str, time, bool or json)"
                                                  % self.tok.value)
-                            raise self.error("expected a parameter type (int, float, str or time)")
+                            raise self.error("expected a parameter type (int, float, str, time, bool or json)")
                         types.append(self.advance().value)
                     params.append(self.expect_name("parameter name"))
                     if self.is_op(","):
@@ -527,6 +527,17 @@ class Parser:
                 self.open_block(n, "while")
                 n["body"] = self.parse_block()
                 return n
+            if kw == "for":
+                self.advance()
+                var = self.expect_name("loop variable")
+                if not (self.tok.kind == "NAME" and self.tok.value == "in"):
+                    raise self.error("expected 'in': for %s in list:" % var)
+                self.advance()
+                n = self.node("for", t, var=var, iter=None, body=[])
+                n["iter"] = self.parse_expr()
+                self.open_block(n, "for")
+                n["body"] = self.parse_block()
+                return n
             if kw == "goto_state":
                 self.advance()
                 n = self.node("goto", t, state=self.expect_name("state name"))
@@ -599,6 +610,18 @@ class Parser:
                 n = self.node("call", t, name=call["name"], args=call["args"])
                 self.end_of_line(n)
                 return n
+            if nxt.kind == "OP" and nxt.value == "[":     # j["a"][0] = value
+                name = self.advance().value
+                keys = []
+                while self.is_op("["):
+                    keys.append(self.parse_subscript())
+                if not self.is_op("="):
+                    raise self.error("expected '=' after %s[...]: only an assignment can start "
+                                     "with a json path" % name)
+                self.advance()
+                n = self.node("jset", t, target=name, keys=keys, value=self.parse_expr())
+                self.end_of_line(n)
+                return n
             raise self.error("expected '=' or '(' after '%s'" % t.value, nxt)
         raise self.error("expected a statement")
 
@@ -650,7 +673,48 @@ class Parser:
                 return operand
             n = self.node("unary", t, op=t.value, operand=operand)
             return n
-        return self.parse_primary()
+        e = self.parse_primary()
+        while self.is_op("["):
+            t = self.tok
+            e = self.node("index", t, obj=e, key=self.parse_subscript())
+        return e
+
+    def parse_subscript(self):
+        """'[' expr ']'"""
+        self.advance()
+        self.nest_in()
+        k = self.parse_expr()
+        self.depth -= 1
+        self.expect_op("]")
+        return k
+
+    def nest_in(self):
+        self.depth += 1
+        if self.depth > MAX_NESTING:
+            raise self.error("expression nested too deeply (max %d levels)" % MAX_NESTING)
+
+    def parse_list(self, close, item):
+        """Items up to `close` (the opening bracket already taken), separated by commas; a
+        comma after the last item is allowed."""
+        out = []
+        self.nest_in()
+        while not self.is_op(close):
+            out.append(item())
+            if self.is_op(","):
+                self.advance()
+                continue
+            if not self.is_op(close):
+                raise self.error("expected ',' or '%s'" % close)
+        self.advance()
+        self.depth -= 1
+        return out
+
+    def parse_entry(self):
+        key = self.parse_expr()
+        if not self.is_op(":"):
+            raise self.error("expected ':' after the key: {\"key\": value}")
+        self.advance()
+        return {"key": key, "value": self.parse_expr()}
 
     def parse_primary(self):
         t = self.tok
@@ -668,6 +732,19 @@ class Parser:
         if t.kind == "KW" and t.value in ("true", "false"):
             self.advance()
             return self.node("bool", t, value=t.value == "true")
+        if t.kind == "KW" and t.value == "null":
+            self.advance()
+            return self.node("null", t)
+        if self.is_op("["):
+            self.advance()
+            n = self.node("jarr", t, items=[])
+            n["items"] = self.parse_list("]", self.parse_expr)
+            return n
+        if self.is_op("{"):
+            self.advance()
+            n = self.node("jobj", t, entries=[])
+            n["entries"] = self.parse_list("}", self.parse_entry)
+            return n
         if t.kind == "NAME":
             self.advance()
             if self.is_op("("):
