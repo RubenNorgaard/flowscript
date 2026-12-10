@@ -127,7 +127,10 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
     (void)arg; (void)base;
     switch (id) {
     case WIFI_EVENT_STA_START:
+        retry_ms = RETRY_FIRST_MS;
         scan();
+        if (!scanning && !linking && !connected && wanted())
+            later();                /* (the scan couldn't start yet: try again shortly) */
         break;
     case WIFI_EVENT_SCAN_DONE:
         pick();
@@ -200,10 +203,10 @@ static int bring_up(void)
         esp_wifi_set_mode(WIFI_MODE_STA);
         inited = 1;
     }
+    radio_up = 1;                   /* (before: STA_START may be handled before esp_wifi_start returns) */
     if ((err = esp_wifi_start()) != ESP_OK)
-        return err;
-    radio_up = 1;
-    return ESP_OK;
+        radio_up = 0;
+    return err;
 }
 
 /* the list or enabled changed: on the event loop's task, with the radio's other events */
