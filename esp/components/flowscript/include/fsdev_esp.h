@@ -15,7 +15,8 @@
  * requests ("#FC ..."): deploy (to the image slot that isn't running, partitions fs_a and
  * fs_b), params (kept in NVS), status, observe ('#FS:' lines for `flowscript view`).
  * The board's externs and events are flowscript/boards/esp32_devkit.fsh: led, gpio_write,
- * gpio_read, gpio_watch, adc_mv, deep_sleep; button, gpio, wake.  Add your own with
+ * gpio_read, gpio_watch, adc_mv, deep_sleep, the ble_* externs (with CONFIG_BT_NIMBLE_ENABLED);
+ * button, gpio, wake, the ble_* events.  Add your own with
  * cfg.externs, and raise events from your code with fsdev_esp_post().
  */
 #pragma once
@@ -48,9 +49,10 @@ typedef struct {
 
 esp_err_t fsdev_esp_start(const fsdev_esp_config *cfg);
 
-/* Raise an event in the script from any task (not from an ISR): int, float and time
- * arguments (at most FS_MAX_EVENT_ARGS).  ESP_ERR_INVALID_STATE before fsdev_esp_start,
- * ESP_ERR_TIMEOUT if the queue stays full for 100 ms. */
+/* Raise an event in the script from any task (not from an ISR): int, float, bool, time and
+ * text (fs_cstr: copied, so it need not outlive the call) arguments, at most
+ * FS_MAX_EVENT_ARGS.  ESP_ERR_INVALID_STATE before fsdev_esp_start, ESP_ERR_TIMEOUT if the
+ * queue stays full for 100 ms. */
 esp_err_t fsdev_esp_post(const char *event, const fs_value *args, int n);
 
 #ifdef __cplusplus

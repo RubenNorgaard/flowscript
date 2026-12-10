@@ -45,6 +45,9 @@ typedef struct {
     /* bind the board's externs (fs_bind ...), set the clock; called after each fs_load */
     void (*bind)(fs_vm *vm, void *user);
     void *user;
+    /* optional: a program boots (not when it resumes from a snapshot): let go of what the
+     * last run set up on the board (BLE services, advertising ...) */
+    void (*booting)(void *user);
 } fsdev_port;
 
 typedef struct {

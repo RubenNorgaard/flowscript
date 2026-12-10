@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import flowscript
+import flowscript.boards
 from flowscript import FlowError
 from flowscript.device import Device, DeviceError
 
@@ -51,7 +52,7 @@ state resting:
 '''
 
 
-class Sim(unittest.TestCase):
+class _SimBoard(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         subprocess.run(["make", "-s", "fsdev-sim"], cwd=C, check=True, stdout=subprocess.DEVNULL)
@@ -76,6 +77,9 @@ class Sim(unittest.TestCase):
         self.dev.send("sim tick %d" % ms)
         self.dev.request("hello")             # everything before the answer has arrived
 
+
+
+class Sim(_SimBoard):
     def test_empty_device(self):
         self.assertEqual(self.dev.hello(), {"protocol": 1, "board": "sim", "loaded": False})
         self.assertEqual(self.dev.status()["run"], "none")
@@ -181,6 +185,99 @@ class Sim(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("range: period", r.stderr)
         self.dev = self.boot()
+
+
+EXAMPLES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "ble")
+
+
+class SimBle(_SimBoard):
+    """Bluetooth LE (c/fsble.c) on the sim board: the radio prints BLE lines, sim ble-... plays the peer."""
+
+    def run_lines(self, *lines):
+        self.console.clear()
+        for line in lines:
+            self.dev.send(line)
+        self.dev.request("hello")
+        return [c for c in self.console if c.startswith(("BLE", "LED"))]
+
+    def example(self, name):
+        with open(os.path.join(EXAMPLES, name)) as f:
+            return f.read()
+
+    def test_all_examples_fit_the_board(self):
+        for name in sorted(os.listdir(EXAMPLES)):
+            self.assertEqual(flowscript.boards.profile("xiao-esp32c6").check(flowscript.compile(self.example(name))), [])
+
+    def test_light_switch_peripheral(self):
+        self.console.clear()
+        self.dev.deploy(self.example("light_switch.fs"), board="sim")
+        self.assertIn('BLE advertise "FlowScript light" connectable 200ms', self.console)
+        self.assertIn("BLE gatt 2e5d0001-5d9f-4eb4-9c61-ad7d50e4cf60[ 1:2e5d0002-5d9f-4eb4-9c61-ad7d50e4cf60:rwn:bool ]",
+                      self.console)
+        self.assertEqual(self.run_lines("sim ble-connect 1 aa:bb:cc:dd:ee:ff", "sim ble-write 1 01", "sim ble-read 1"),
+                         ["LED 0 0 40", "BLE value 1 01"])
+        self.assertEqual(self.dev.status()["state"], "lit")
+        # the button switches it off: a subscribed phone is told
+        self.assertEqual(self.run_lines("sim button 1", "sim button 0"), ["LED 0 0 0", "BLE notify 1 00"])
+        # a bool is one byte
+        self.assertEqual(self.run_lines("sim ble-write 1 0100"), ["BLE write refused"])
+        # a new program starts with no services
+        self.assertEqual(self.run_lines("#FC reset"), ["BLE gatt", "BLE quiet", "BLE gatt 2e5d0001-5d9f-4eb4-9c61-ad7d50e4cf60"
+                         "[ 1:2e5d0002-5d9f-4eb4-9c61-ad7d50e4cf60:rwn:bool ]", 'BLE advertise "FlowScript light" connectable 200ms',
+                         "LED 0 0 0"])
+
+    def test_battery_meter(self):
+        self.dev.deploy(self.example("battery_meter.fs"), board="sim")
+        self.assertIn("BLE gatt 180f[ 1:2a19:rn:u8 ]", self.console)
+        # 1900 mV through a divider of 2: 3800 mV is 55 % (0x37) between 3300 and 4200
+        self.assertEqual(self.run_lines("sim adc 0 1900", "sim tick 10000", "sim ble-read 1"),
+                         ["BLE notify 1 37", "BLE value 1 37"])
+        self.assertEqual(self.run_lines("sim ble-connect 0 11:22:33:44:55:66"), ["LED 0 40 0"])
+        self.assertEqual(self.run_lines("sim ble-disconnect 0 19"), ["LED 0 0 0"])
+        self.assertEqual(self.dev.status()["state"], "waiting")
+
+    def test_battery_monitor_central(self):
+        self.console.clear()
+        self.dev.deploy(self.example("battery_monitor.fs"), board="sim")
+        self.assertIn('BLE scan 5000 "FlowScript battery"', self.console)
+        self.assertEqual(self.run_lines("sim ble-found 11:22:33:44:55:66 -60 FlowScript battery", "sim ble-scan-done 1",
+                                        "sim ble-connect 0 11:22:33:44:55:66"),
+                         ["BLE connect 11:22:33:44:55:66", "BLE read 0 2a19", "BLE subscribe 0 2a19 1"])
+        self.assertEqual(self.run_lines("sim ble-value 0 2a19 0f", "sim ble-value 0 2a19 50"), ["LED 40 0 0", "LED 0 0 0"])
+
+    def test_beacon_and_custom_formats(self):
+        self.dev.deploy(self.example("beacon.fs"), board="sim")
+        self.assertEqual(self.run_lines("sim adc 0 1234", "sim tick 5000"),
+                         ['BLE advertise "FlowScript beacon" beacon 1000ms data ffff:1234/2'])
+        src = """extern ble_service(str uuid)
+extern ble_characteristic(str uuid, str props, str format) -> int
+extern ble_set(int ch, int value)
+extern ble_set_text(int ch, str text)
+extern ble_get(int ch) -> int
+extern ble_get_text(int ch) -> str
+extern ble_advertise(bool connectable, int interval_ms)
+event ble_written(int ch, int value, str text)
+int t = 0
+int n = 0
+state a:
+    on boot:
+        ble_service("0x181A")
+        t = ble_characteristic("2A6E", "read notify", "i16")
+        n = ble_characteristic("12345678-1234-5678-1234-56789abcdef0", "read write", "str")
+        ble_set(t, -40000)
+        ble_set_text(n, "hello")
+        ble_advertise(true, 100)
+    on ble_written(ch, value, text):
+        info "{ch} {value} {text} {ble_get(t)} {ble_get_text(n)}"
+"""
+        self.console.clear()
+        self.dev.deploy(src, board="sim")
+        self.assertIn("BLE gatt 181a[ 1:2a6e:rn:i16 2:12345678-1234-5678-1234-56789abcdef0:rw:str ]", self.console)
+        self.assertEqual(self.run_lines("sim ble-read 1", "sim ble-read 2"), ["BLE value 1 0080", "BLE value 2 68656c6c6f"])
+        self.run_lines("sim ble-write 2 6869", "sim ble-write 1 0000")
+        logs = [n.words[1] for n in self.dev.notices if n.kind == "log"]
+        self.assertEqual(logs[-1], '"2 2 hi -32768 hi"')
+        self.assertIn("BLE write refused", self.console)          # not writable
 
 
 if __name__ == "__main__":

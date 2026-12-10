@@ -81,3 +81,54 @@ deploys (where the new program still has them). `deep_sleep` keeps the program's
 
 No board at hand? `make -C c fsdev-sim` builds the same runtime for the desktop:
 `flowscript device --sim DIR ...` drives it the same way. The protocol is in FSD.md (fsdev).
+
+## Bluetooth LE
+
+Scripts can use Bluetooth LE through the `ble_*` externs and events of the board profile
+(`flowscript/boards/esp32_devkit.fsh` lists them all). A script can act in three roles, and
+in more than one at once:
+
+- **peripheral**: phones connect to it and use its services;
+- **beacon**: it only advertises, with a number in its manufacturer data;
+- **central**: it scans for, connects to and uses other devices.
+
+The standard Battery Service takes one call:
+
+```
+on boot:
+  ble_name("My meter")
+  ble_battery(87)                  # adds the service; call it again with each new level
+  ble_advertise(true, 500)         # connectable, every 500 ms
+```
+
+A custom service is a UUID with characteristics. Each characteristic has properties
+(`read`, `write`, `notify`) and a format (`bool`, `u8` … `i32`, `str`). A phone's writes
+arrive as `ble_written(ch, value, text)`. `ble_set` and its variants change a value, and
+subscribed phones are told:
+
+```
+ble_service("2e5d0001-5d9f-4eb4-9c61-ad7d50e4cf60")
+light = ble_characteristic("2e5d0002-5d9f-4eb4-9c61-ad7d50e4cf60", "read write notify", "bool")
+ble_set_bool(light, true)
+```
+
+As a central, a script calls `ble_scan` (which raises `ble_found` and then `ble_scan_done`)
+and `ble_connect` (which raises `ble_connected` once the peer's characteristics are known).
+It then uses `ble_read`, `ble_write` and `ble_subscribe` by UUID; answers and notifications
+arrive as `ble_value`.
+
+What a program sets up ends when it boots again: after a reset, a new deploy or
+`deep_sleep`. Set it up in `on boot` (and `on wake`). A new GATT table drops the phones that
+are connected. NimBLE starts the first time a script uses Bluetooth, so a script that
+doesn't use it costs nothing. The example firmware enables NimBLE in `sdkconfig.defaults`;
+firmware built without it has no `ble_*` externs, and a deploy that needs them is refused.
+
+Examples, in `examples/ble/`:
+
+- `battery_meter.fs`: the Battery Service, from an ADC pin.
+- `light_switch.fs`: the LED as a custom characteristic a phone switches.
+- `beacon.fs`: advertising only.
+- `battery_monitor.fs`: a central that watches a battery meter.
+
+Try a peripheral with nRF Connect or LightBlue on a phone. On the desktop simulator,
+`sim ble-...` lines play the phone (see `c/fsdev_sim.c`).

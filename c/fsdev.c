@@ -223,6 +223,8 @@ const char *fsdev_start(fsdev *d, const uint8_t *snapshot, size_t n)
     if (snapshot && n && fs_restore(&d->vm, snapshot, n) == FS_OK)
         how = "restored";
     else {
+        if (d->port->booting)
+            d->port->booting(d->port->user);
         fs_reset(&d->vm);
         fs_start(&d->vm);
     }

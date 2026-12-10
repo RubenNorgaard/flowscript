@@ -11,6 +11,15 @@
  *   sim gpio PIN LEVEL     an input level (event gpio(pin, level) if the script watches it)
  *   sim adc CH MV          what adc_mv(CH) reads
  *   sim quit
+ * and Bluetooth LE (fsble): the radio prints "BLE ..." lines for what it would do, and
+ *   sim ble-connect CONN ADDRESS        a peer connected (ble_connected)
+ *   sim ble-disconnect CONN REASON      ... and went (ble_disconnected)
+ *   sim ble-write CH HEX                a peer wrote characteristic CH (ble_written)
+ *   sim ble-read CH                     a peer reads CH: prints "BLE value CH HEX"
+ *   sim ble-found ADDRESS RSSI NAME     a scan found a device (ble_found)
+ *   sim ble-scan-done N                 (ble_scan_done)
+ *   sim ble-value CONN UUID HEX         a read answer or a notification (ble_value)
+ *   sim ble-failed CONN UUID CODE       (ble_failed)
  * deep_sleep(ms) snapshots the program, "reboots" (init again) and resumes it with wake(1),
  * as the ESP port does with RTC memory.
  */
@@ -19,12 +28,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "fsble.h"
 #include "fsdev.h"
+#include "fs_text.h"
 
 static const char *dir;
 static int64_t now_ms;
 static int gpio_in[64], gpio_watched[64], adc[16], sleep_ms = -1;
 static fsdev dev;
+static fsble ble;
 static uint8_t *slots[2];
 static size_t slot_size[2];
 static uint8_t *builtin;
@@ -181,9 +193,114 @@ static int64_t clock_ms(fs_vm *vm, void *u)
     return now_ms;
 }
 
+/* ---- the sim board's radio ---- */
+static void hex(const uint8_t *d, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++)
+        printf("%02x", d[i]);
+}
+
+static const char *props_text(int p)
+{
+    static char t[24];
+    snprintf(t, sizeof t, "%s%s%s", p & FSBLE_READ ? "r" : "", p & FSBLE_WRITE ? "w" : "", p & FSBLE_NOTIFY ? "n" : "");
+    return t;
+}
+
+static void ble_apply(fsble *b, void *u)
+{
+    static const char *const fmt[] = {"bool", "u8", "u16", "u32", "i8", "i16", "i32", "str"};
+    int i, k;
+    (void)u;
+    if (b->gatt_changed) {
+        printf("BLE gatt");
+        for (i = 0; i < b->n_services; i++) {
+            printf(" %s[", b->services[i].uuid);
+            for (k = 0; k < b->n_chars; k++)
+                if (b->chars[k].service == i)
+                    printf(" %d:%s:%s:%s", k + 1, b->chars[k].uuid, props_text(b->chars[k].props), fmt[b->chars[k].format]);
+            printf(" ]");
+        }
+        printf("\n");
+    }
+    if (b->advertising) {
+        printf("BLE advertise \"%s\" %s %ldms", b->name, b->connectable ? "connectable" : "beacon", (long)b->interval_ms);
+        if (b->adv_bytes)
+            printf(" data %04lx:%ld/%ld", (long)b->company, (long)b->adv_value, (long)b->adv_bytes);
+        printf("\n");
+    } else {
+        printf("BLE quiet\n");
+    }
+}
+
+static void ble_changed(fsble *b, int ch, void *u)
+{
+    uint8_t v[FSBLE_VALUE_MAX];
+    size_t n = fsble_value(b, ch, v, sizeof v);
+    (void)u;
+    printf("BLE notify %d ", ch);
+    hex(v, n);
+    printf("\n");
+}
+
+static void ble_scan(fsble *b, int32_t ms, const char *prefix, void *u)
+{
+    (void)b; (void)u;
+    printf("BLE scan %ld \"%s\"\n", (long)ms, prefix);
+}
+
+static void ble_connect(fsble *b, const char *addr, void *u)
+{
+    (void)b; (void)u;
+    printf("BLE connect %s\n", addr);
+}
+
+static void ble_disconnect(fsble *b, int conn, void *u)
+{
+    (void)b; (void)u;
+    printf("BLE disconnect %d\n", conn);
+}
+
+static void ble_read(fsble *b, int conn, const char *uuid, void *u)
+{
+    (void)b; (void)u;
+    printf("BLE read %d %s\n", conn, uuid);
+}
+
+static void ble_write(fsble *b, int conn, const char *uuid, const uint8_t *d, size_t n, void *u)
+{
+    (void)b; (void)u;
+    printf("BLE write %d %s ", conn, uuid);
+    hex(d, n);
+    printf("\n");
+}
+
+static void ble_subscribe(fsble *b, int conn, const char *uuid, int on, void *u)
+{
+    (void)b; (void)u;
+    printf("BLE subscribe %d %s %d\n", conn, uuid, on);
+}
+
+static void ble_say(const char *text, void *u)
+{
+    (void)u;
+    printf("#FN %s\n", text);
+}
+
+static const fsble_port ble_port = {ble_apply, ble_changed, ble_scan, ble_connect, ble_disconnect, ble_read,
+                                    ble_write, ble_subscribe, ble_say, NULL, NULL};
+
+static void booting(void *u)
+{
+    (void)u;
+    fsble_reset(&ble);
+}
+
 static void bind(fs_vm *vm, void *u)
 {
     (void)u;
+    fsble_bind(&ble, vm);
     fs_bind(vm, "led", x_led);
     fs_bind(vm, "gpio_write", x_gpio_write);
     fs_bind(vm, "gpio_read", x_gpio_read);
@@ -193,7 +310,67 @@ static void bind(fs_vm *vm, void *u)
     fs_set_clock(vm, clock_ms);
 }
 
-static const fsdev_port port = {"sim", con_write, slot_begin, slot_write, slot_image, kv_set, kv_get, bind, NULL};
+static const fsdev_port port = {"sim", con_write, slot_begin, slot_write, slot_image, kv_set, kv_get, bind, NULL,
+                                booting};
+
+/* "sim ble-..." lines: what a peer does */
+static void sim_ble(char *w)
+{
+    char a[64], b[128], name[64];
+    uint8_t data[FSBLE_VALUE_MAX];
+    char text[FSBLE_VALUE_MAX + 1];
+    fs_value v[4];
+    int x = 0, y = 0;
+    long n;
+    a[0] = b[0] = name[0] = 0;
+    if (sscanf(w, "ble-connect %d %63s", &x, a) == 2) {
+        v[0] = fs_int(x);
+        v[1] = fs_cstr(a);
+        fsdev_post(&dev, "ble_connected", v, 2);
+    } else if (sscanf(w, "ble-disconnect %d %d", &x, &y) == 2) {
+        v[0] = fs_int(x);
+        v[1] = fs_int(y);
+        fsdev_post(&dev, "ble_disconnected", v, 2);
+    } else if (sscanf(w, "ble-write %d %127s", &x, b) == 2) {
+        int32_t value = 0;
+        if ((n = fst_unhex(b, data, sizeof data)) < 0 ||
+            fsble_written(&ble, x, data, (size_t)n, &value, text, sizeof text) < 0) {
+            printf("BLE write refused\n");
+            return;
+        }
+        v[0] = fs_int(x);
+        v[1] = fs_int(value);
+        v[2] = fs_cstr(text);
+        fsdev_post(&dev, "ble_written", v, 3);
+    } else if (sscanf(w, "ble-read %d", &x) == 1) {
+        n = (long)fsble_value(&ble, x, data, sizeof data);
+        printf("BLE value %d ", x);
+        hex(data, (size_t)n);
+        printf("\n");
+    } else if (sscanf(w, "ble-found %63s %d %63[^\n]", a, &x, name) >= 2) {
+        v[0] = fs_cstr(a);
+        v[1] = fs_cstr(name);
+        v[2] = fs_int(x);
+        fsdev_post(&dev, "ble_found", v, 3);
+    } else if (sscanf(w, "ble-scan-done %d", &x) == 1) {
+        v[0] = fs_int(x);
+        fsdev_post(&dev, "ble_scan_done", v, 1);
+    } else if (sscanf(w, "ble-value %d %63s %127s", &x, a, b) == 3) {
+        if ((n = fst_unhex(b, data, sizeof data)) < 0)
+            return;
+        fsble_text(data, (size_t)n, text, sizeof text);
+        v[0] = fs_int(x);
+        v[1] = fs_cstr(a);
+        v[2] = fs_int(fsble_number(data, (size_t)n));
+        v[3] = fs_cstr(text);
+        fsdev_post(&dev, "ble_value", v, 4);
+    } else if (sscanf(w, "ble-failed %d %63s %d", &x, a, &y) == 3) {
+        v[0] = fs_int(x);
+        v[1] = fs_cstr(a);
+        v[2] = fs_int(y);
+        fsdev_post(&dev, "ble_failed", v, 3);
+    }
+}
 
 /* deep_sleep: snapshot, "reboot", resume with wake(1) */
 static void maybe_sleep(void)
@@ -208,6 +385,7 @@ static void maybe_sleep(void)
     now_ms += sleep_ms;
     sleep_ms = -1;
     memset(gpio_watched, 0, sizeof gpio_watched);
+    fsble_reset(&ble);                  /* the radio is off after deep sleep (RAM is gone) */
     fsdev_init(&dev, &port, builtin, builtin_len);
     printf("#FN woke %s\n", fsdev_start(&dev, n > 0 && n <= (int)sizeof snap ? snap : NULL, n > 0 ? (size_t)n : 0));
     fsdev_post(&dev, "wake", &cause, 1);
@@ -237,6 +415,7 @@ int main(int argc, char **argv)
     }
     for (i = 0; i < 64; i++)
         gpio_in[i] = 1;             /* inputs with pull-ups */
+    fsble_init(&ble, &ble_port);
     printf("fsdev-sim: board sim\n");
     if (fsdev_init(&dev, &port, builtin, builtin_len) == 0)
         printf("fsdev-sim: %s\n", fsdev_start(&dev, NULL, 0));
@@ -276,6 +455,8 @@ int main(int argc, char **argv)
             sscanf(w + 4, "%d %d", &ch, &mv);
             if (ch >= 0 && ch < 16)
                 adc[ch] = mv;
+        } else if (!strncmp(w, "ble-", 4)) {
+            sim_ble(w);
         } else if (!strncmp(w, "quit", 4)) {
             break;
         }

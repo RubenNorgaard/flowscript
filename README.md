@@ -337,7 +337,9 @@ flowscript device --port /dev/cu.usbmodem101 status
 
 The board offers `led`, `gpio_write`, `gpio_read`, `gpio_watch`, `adc_mv` and
 `deep_sleep` (the program sleeps and resumes with its state and timers), and the events
-`button`, `gpio` and `wake` (`flowscript/boards/esp32_devkit.fsh`). `deploy` checks the
+`button`, `gpio` and `wake` (`flowscript/boards/esp32_devkit.fsh`). Scripts can also use
+Bluetooth LE: as a peripheral with the Battery Service or their own services, as a beacon,
+or as a central that scans and connects (`ble_*`, examples in `examples/ble/`). `deploy` checks the
 script against the board first. The device writes the new image to the slot that isn't
 running and switches only if the image loads and binds. Parameters survive reboots and
 deploys. `flowscript.device.Device` does the same from Python. `make -C c fsdev-sim` builds

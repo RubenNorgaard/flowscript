@@ -29,6 +29,7 @@
 #include "driver/uart_vfs.h"
 #endif
 
+#include "fsble_esp.h"
 #include "fsdev.h"
 #include "fsdev_esp.h"
 
@@ -44,6 +45,7 @@ typedef struct {
     char *line;                         /* MSG_LINE: heap */
     char event[32];                     /* MSG_EVENT */
     fs_value args[FS_MAX_EVENT_ARGS];
+    char *strs;                         /* MSG_EVENT: the str arguments' text (heap) */
 } msg_t;
 
 static fsdev dev;
@@ -366,9 +368,16 @@ static void bind(fs_vm *vm, void *u)
     fs_bind(vm, "gpio_watch", x_gpio_watch);
     fs_bind(vm, "adc_mv", x_adc_mv);
     fs_bind(vm, "deep_sleep", x_deep_sleep);
+    fsble_esp_bind(vm);
     for (i = 0; i < config.n_externs; i++)
         fs_bind(vm, config.externs[i].name, config.externs[i].fn);
     fs_set_clock(vm, clock_ms);
+}
+
+static void booting(void *u)
+{
+    (void)u;
+    fsble_esp_booting();
 }
 
 static void go_to_sleep(void)
@@ -430,6 +439,7 @@ static void fs_task(void *arg)
                 }
             } else {
                 fsdev_post(&dev, m.event, m.args, m.n);
+                free(m.strs);
             }
         }
         now = esp_timer_get_time();
@@ -446,18 +456,36 @@ static void fs_task(void *arg)
 esp_err_t fsdev_esp_post(const char *event, const fs_value *args, int n)
 {
     msg_t m = {.kind = MSG_EVENT};
+    size_t need = 0, at = 0;
     int i;
     if (!queue)
         return ESP_ERR_INVALID_STATE;
     if (n < 0 || n > FS_MAX_EVENT_ARGS || strlen(event) >= sizeof m.event)
         return ESP_ERR_INVALID_ARG;
     for (i = 0; i < n; i++)
-        if (args[i].type == FS_STR || args[i].type == FS_CSTR)
-            return ESP_ERR_INVALID_ARG;     /* strings: not across tasks */
+        if (args[i].type == FS_STR)
+            return ESP_ERR_INVALID_ARG;     /* a VM's string: pass its text, fs_cstr(fs_str(...)) */
+        else if (args[i].type == FS_CSTR)
+            need += strlen(args[i].as.c) + 1;
     strcpy(m.event, event);
     memcpy(m.args, args, sizeof args[0] * (size_t)n);
     m.n = (uint8_t)n;
-    return xQueueSend(queue, &m, pdMS_TO_TICKS(100)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+    if (need) {                         /* the text travels with the event: copied */
+        if (!(m.strs = malloc(need)))
+            return ESP_ERR_NO_MEM;
+        for (i = 0; i < n; i++)
+            if (args[i].type == FS_CSTR) {
+                size_t len = strlen(args[i].as.c) + 1;
+                memcpy(m.strs + at, args[i].as.c, len);
+                m.args[i].as.c = m.strs + at;
+                at += len;
+            }
+    }
+    if (xQueueSend(queue, &m, pdMS_TO_TICKS(100)) != pdTRUE) {
+        free(m.strs);
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
 }
 
 esp_err_t fsdev_esp_start(const fsdev_esp_config *cfg)
@@ -475,8 +503,9 @@ esp_err_t fsdev_esp_start(const fsdev_esp_config *cfg)
     parts[0] = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, PART_SUBTYPE, "fs_a");
     parts[1] = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, PART_SUBTYPE, "fs_b");
     port = (fsdev_port){CONFIG_FLOWSCRIPT_BOARD_NAME, con_write, slot_begin, slot_write, slot_image,
-                        kv_set, kv_get, bind, NULL};
+                        kv_set, kv_get, bind, NULL, booting};
     queue = xQueueCreate(16, sizeof(msg_t));
+    fsble_esp_init();
     if (!queue)
         return ESP_ERR_NO_MEM;
     console_init();

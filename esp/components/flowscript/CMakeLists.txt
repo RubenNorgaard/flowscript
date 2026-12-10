@@ -6,10 +6,13 @@ if(NOT EXISTS "${fs_c}/flowscript.c")
 endif()
 
 idf_component_register(
-    SRCS "${fs_c}/flowscript.c" "${fs_c}/fs_text.c" "${fs_c}/fsdev.c" "fsdev_esp.c"
+    SRCS "${fs_c}/flowscript.c" "${fs_c}/fs_text.c" "${fs_c}/fsdev.c" "${fs_c}/fsble.c"
+         "fsdev_esp.c" "fsble_esp.c"
     INCLUDE_DIRS "include" "${fs_c}"
+    PRIV_INCLUDE_DIRS "."
     REQUIRES esp_driver_gpio esp_driver_rmt esp_driver_uart esp_driver_usb_serial_jtag
-             esp_adc esp_partition esp_timer nvs_flash vfs)
+             esp_adc esp_partition esp_timer nvs_flash vfs
+    PRIV_REQUIRES bt)
 
 target_compile_definitions(${COMPONENT_LIB} PUBLIC
     FS_MAX_PARAMS=${CONFIG_FLOWSCRIPT_MAX_PARAMS})
