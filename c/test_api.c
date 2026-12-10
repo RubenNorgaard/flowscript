@@ -8,6 +8,7 @@
  * - fs_load rejects every truncation of the image and bad magic/version
  * - typed values: fs_post with C strings and int -> float, wrong types, a string
  *   too long (FS_ERR_MEM + fault 12), an extern returning the wrong type (fault 10),
+ *   strings moved by the collector (also under an extern's result pointing into them),
  *   fs_format / fs_parse_float / fs_parse_time, the clock
  * - snapshots: fs_snapshot busy / too small / round trip, fs_restore errors
  * - recording: frames arrive in pieces with end = 1 last, lengths are right
@@ -52,7 +53,14 @@ static fs_value x_echo(fs_vm *vm, const fs_value *args, int argc, void *user)
     const char *s = fs_str(vm, args[0], &n);
     (void)argc; (void)user;
     snprintf(echoed, sizeof(echoed), "%s?", s ? s : "(null)");
-    return fs_cstr(echoed);              /* copied into a string slot by the VM */
+    return fs_cstr(echoed);              /* copied into string memory by the VM */
+}
+
+/* returns the VM's own text: a pointer into string memory */
+static fs_value x_same(fs_vm *vm, const fs_value *args, int argc, void *user)
+{
+    (void)argc; (void)user;
+    return fs_cstr(fs_str(vm, args[0], NULL));
 }
 
 static fs_value x_wrong(fs_vm *vm, const fs_value *args, int argc, void *user)
@@ -147,6 +155,15 @@ static fs_value x_flood(fs_vm *vm, const fs_value *args, int argc, void *user)
     for (i = 0; i < FS_QUEUE_SIZE + 1; i++)
         fs_post(vm, ev, NULL, 0);
     return fs_int(0);
+}
+
+/* A text that can never fit in string memory: fault 12 */
+static const char *too_long(void)
+{
+    static char t[FS_STR_BYTES + 1];
+    memset(t, 'x', FS_STR_BYTES);
+    t[FS_STR_BYTES] = 0;
+    return t;
 }
 
 static int global_index(fs_vm *vm, const char *name)
@@ -249,7 +266,7 @@ static void test_params(const char *path)
     ids[1] = tag;
     v[1] = fs_int(1);                                   /* an int for a str */
     CHECK(fs_set_params(&pvm, ids, v, 2, &why) == FS_ERR_ARG && why == 1);
-    v[1] = fs_cstr("a text that is much longer than the sixty-four bytes a string slot can hold!");
+    v[1] = fs_cstr(too_long());                         /* more than all of string memory */
     CHECK(fs_set_params(&pvm, ids, v, 2, &why) == FS_ERR_MEM && why == FS_FAULT_STR_LONG);
     CHECK(fs_param(&pvm, lo).as.i == 5 && strcmp(fs_str(&pvm, fs_param(&pvm, tag), &n), "runtime text") == 0);
     CHECK(n_faults == faults && pvm.q_count == 0);
@@ -263,7 +280,7 @@ static void test_params(const char *path)
     fs_run(&pvm, 100000);
     CHECK(poke_result == FS_ERR_BUSY && fs_param(&pvm, lo).as.i == 5);
 
-    /* reset keeps the values (and the run-time string's slot) */
+    /* reset keeps the values (and the run-time string) */
     fs_reset(&pvm);
     CHECK(fs_param(&pvm, lo).as.i == 5 && strcmp(fs_str(&pvm, fs_param(&pvm, tag), &n), "runtime text") == 0);
     CHECK(fs_strings_in_use(&pvm) == 1 && fs_global(&pvm, 5).as.i == 0);
@@ -324,6 +341,7 @@ int main(int argc, char **argv)
     CHECK(fs_unbound(&vm) && strcmp(fs_unbound(&vm), "flood") == 0);
     CHECK(fs_bind(&vm, "echo", x_echo) == 1);
     CHECK(fs_bind(&vm, "wrong", x_wrong) == 1);
+    CHECK(fs_bind(&vm, "same", x_same) == 1);
     CHECK(fs_extern_ret(&vm, fs_extern_id(&vm, "echo")) == FS_STR);
     CHECK(fs_extern_ret(&vm, fs_extern_id(&vm, "record")) == FS_INT);
     CHECK(fs_extern_arg_type(&vm, fs_extern_id(&vm, "echo"), 0) == FS_STR);
@@ -386,7 +404,7 @@ int main(int argc, char **argv)
         t[0] = fs_cstr("hi");
         t[1] = fs_int(3);                             /* int accepted for a float */
         CHECK(fs_post(&vm, ev_text, t, 2) == FS_OK);
-        CHECK(fs_strings_in_use(&vm) == 1);           /* "hi" copied into a slot */
+        CHECK(fs_strings_in_use(&vm) == 1 && fs_str_bytes_used(&vm) == 8);   /* "hi" copied */
         fs_run(&vm, 100000);
         CHECK(strcmp(echoed, "hi!?") == 0);
         CHECK(fs_global(&vm, global_index(&vm, "lastx")).type == FS_FLOAT &&
@@ -400,13 +418,13 @@ int main(int argc, char **argv)
         t[1] = fs_cstr("3");                          /* a str for a float: refused */
         CHECK(fs_post(&vm, ev_text, t, 2) == FS_ERR_ARG);
         CHECK(vm.q_count == 0);
-        t[0] = fs_cstr("0123456789012345678901234567890123456789012345678901234567890123456789");
+        t[0] = fs_cstr(too_long());
         t[1] = fs_float(1.5);
         faults0 = n_faults;
         CHECK(fs_post(&vm, ev_text, t, 2) == FS_ERR_MEM);
         CHECK(n_faults == faults0 + 1 && last_fault == FS_FAULT_STR_LONG && last_fault_pc == -1);
         CHECK(vm.q_count == 0);
-        CHECK(fs_post(&vm, ev_text, NULL, 0) == FS_OK);   /* missing: "" and 0.0, no slot */
+        CHECK(fs_post(&vm, ev_text, NULL, 0) == FS_OK);   /* missing: "" and 0.0, no memory */
         fs_run(&vm, 100000);
         CHECK(strcmp(echoed, "!?") == 0);
 
@@ -414,6 +432,31 @@ int main(int argc, char **argv)
         CHECK(fs_post(&vm, fs_event_id(&vm, "mistype"), NULL, 0) == FS_OK);
         fs_run(&vm, 100000);
         CHECK(n_faults == faults0 + 2 && last_fault == FS_FAULT_TYPE && last_fault_pc >= 0);
+
+        /* the collector moves strings: the text stays right, also when it runs while an
+         * extern's result (pointing into string memory) is copied.  A fresh VM each time,
+         * so that for some n the first collection is exactly then. */
+        {
+            static fs_vm cvm;
+            int k, bad = 0, ok = 1;
+            for (k = 0; k < 80; k++) {
+                fs_value ca[2];
+                char piece[80], want[96];
+                ok &= fs_load(&cvm, img, len) == FS_OK && fs_bind(&cvm, "same", x_same) == 1;
+                fs_start(&cvm);
+                fs_run(&cvm, 100000);
+                snprintf(piece, sizeof piece, "piece %d of a text long enough to need some room", k);
+                snprintf(want, sizeof want, "%s-tail", piece);
+                ca[0] = fs_cstr(piece);
+                ca[1] = fs_int(k);
+                ok &= fs_post(&cvm, fs_event_id(&cvm, "churn"), ca, 2) == FS_OK;
+                fs_run(&cvm, 1000000);
+                if (strcmp(fs_str(&cvm, fs_global(&cvm, global_index(&cvm, "last")), NULL), want) != 0)
+                    bad++;
+                ok &= fs_str_bytes_used(&cvm) <= FS_STR_BYTES && cvm.faults == 0;
+            }
+            CHECK(ok && bad == 0);
+        }
 
         CHECK(fs_parse_float("2.5e3", 5, &f) == 0 && f == 2500.0);
         CHECK(fs_parse_float("2.5x", 4, &f) == -1);

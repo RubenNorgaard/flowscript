@@ -1,4 +1,4 @@
-# FlowScript — Language & Bytecode Specification (v6)
+# FlowScript — Language & Bytecode Specification (v7)
 
 FlowScript is a small, event-driven scripting language for describing the *internal
 flow* of a larger system. The host system (firmware written in C, a Python service, …)
@@ -9,7 +9,7 @@ Design goals, in priority order:
 
 1. **Fast to learn** – a small set of keywords, five value types, no memory management.
 2. **Fast to execute** – stack VM, 1-byte opcodes, no heap: strings live in a fixed
-   pool inside the VM.
+   block of string memory inside the VM.
 3. **Fast to visualize** – every statement is exactly one flowchart node, every
    condition is a tree of logic gates. Script ⇄ flowchart is a lossless round trip.
 4. **Easy to embed** – the C VM is a single `.c/.h` pair, no `malloc`, no libc beyond
@@ -40,6 +40,10 @@ v6 (0.10) adds the type **`bool`** (3): `true` and `false`, what comparisons and
 (`if count:` is now `if count != 0:`), and a bool is not a number (`int(b)` gives 0 or 1).
 `flowscript migrate` rewrites older scripts. Images are format 6 (8); the VMs still load
 and run format-5 images as before, where comparisons give ints.
+v7 (0.14) replaces the string slots (`FS_STR_SLOTS` strings of at most `FS_STR_LEN` bytes)
+with one **string memory** of `FS_STR_BYTES` (7.1): a run-time string can be any length,
+and there can be any number of them, as long as the strings in use fit. A host profile
+declares the memory its host has (`@limits`, section 11). The image format is unchanged.
 
 ---
 
@@ -130,7 +134,7 @@ Every value has one of five types, known at compile time:
 | `int` | 32-bit signed integer, wrap-around arithmetic | `42`, `0x7F`, `30s` |
 | `bool` | `true` or `false` | `true`, `false` |
 | `float` | IEEE 754 double | `2.5`, `1e-3` |
-| `str` | immutable byte string (UTF-8 by convention), at most `FS_STR_LEN` bytes at run time | `"text"` |
+| `str` | immutable byte string (UTF-8 by convention), up to 65535 bytes | `"text"` |
 | `time` | instant in UTC: milliseconds since 1970-01-01T00:00:00Z (int64), proleptic Gregorian calendar | `time(2026, 11, 1)`, `time("2026-11-01T12:00:00Z")` |
 
 * bool: comparisons and `and`/`or`/`xor`/`not` give a bool, and a condition (`if`,
@@ -144,8 +148,8 @@ Every value has one of five types, known at compile time:
 * **Promotion**: an int is converted to float where a float is expected (mixed arithmetic
   and comparisons, assignments, arguments, return values). Nothing else is implicit:
   `int(x)` truncates a float toward zero (fault 13 if out of range or nan).
-* str: `+` joins, `== != < <= > >=` compare bytewise. Strings created at run time are
-  held in `FS_STR_SLOTS` slots; see 7.1.
+* str: `+` joins, `== != < <= > >=` compare bytewise. Strings created at run time share
+  the VM's string memory (`FS_STR_BYTES`); see 7.1.
 * time: `time + int`, `int + time` and `time - int` (milliseconds) give a time;
   `time - time` gives the difference in ms as an int, saturated to the int range (about
   ±24.8 days; use `float(t2) - float(t1)` seconds for longer spans). Times compare.
@@ -389,7 +393,7 @@ nothing is queued then, and `boot` and the first `enter` see the values.
 
 **Lifetime.** `fs_load` gives every parameter its default. `reset()` and `start()` keep
 the current values (the configuration is the host's, not part of the run; a parameter's
-run-time string keeps its string slot across `reset()`, every other slot is freed);
+run-time string stays in string memory across `reset()`, every other one is freed);
 restoring a snapshot sets the snapshot's values (10.1), since a snapshot is the whole
 picture of a run.
 
@@ -473,7 +477,7 @@ info "entered braking at a loss of {loss_pct}%"
   pieces, braces doubled, and `{}` for each value (`"aggression {} exceeds the maximum of
   {}"`). At run time the VM evaluates the values and calls the host with the level, the
   template and the values; it never builds the message. A log statement therefore
-  costs no string slot and no float or time formatting in the VM, and works in every C
+  costs no string memory and no float or time formatting in the VM, and works in every C
   build (`FS_NO_STR`, `FS_NO_TEXT` ...). Formatting is the host's choice: render it
   (`fs_format_log`, Python's `format_log`: a str as itself, other values as in the traces),
   print the template and the values, or send the template's index and the raw values
@@ -594,8 +598,8 @@ queue-full fault raised outside a handler (host `post`/`tick`) and for fault 9.
 | unbound extern | 8 |
 | dispatch chain limit (script never idle) | 9 |
 | type mismatch (bad bytecode, or an extern returned / host posted the wrong type) | 10 |
-| out of string slots | 11 |
-| string longer than `FS_STR_LEN` | 12 |
+| out of string memory: the strings in use leave no room for a new one | 11 |
+| a string that can never fit: longer than 65535 bytes, or bigger than all of string memory | 12 |
 | invalid value (`int("x")`, `int(nan)`, `time(2026, 2, 30)`, …) | 13 |
 
 ### 7.1 Values in the VM and strings
@@ -612,16 +616,31 @@ Compiled code never mismatches; the checks keep a corrupt image or a wrong host 
 from being misread.
 
 Strings created at run time (`+`, `str()`, `substr()`, extern results, host event
-arguments) take one of `FS_STR_SLOTS` slots of `FS_STR_LEN` bytes. String constants live in
-the image and take no slot. When no slot is free the VM **collects**: it frees every slot
-not referenced from a global, the value stack or the event queue (mark and sweep), then
-tries again; if all are still in use the instruction faults with 11. A string longer than
-`FS_STR_LEN` faults with 12 before any slot is taken. While an instruction or extern runs,
-its operands stay on the stack, so they are never collected under it. Both VMs take the
-lowest free slot and collect at the same moments, so faults 11 and 12 happen at the same
-instruction.
+arguments, parameter values) share the VM's **string memory** of `FS_STR_BYTES` bytes, a
+build option of the host (default 1152, what 16 strings of 64 bytes took before v7; a host
+profile declares its own, section 11). String constants live in the image and take none.
+A string of n bytes **costs** `4 + 4·⌈(n+1)/4⌉` bytes: a 4-byte header, the bytes and a
+NUL, rounded up to 4. The empty string costs nothing.
 
-`fs_post` copies the host's string arguments into slots (the queue entry is reserved
+A string **in use** is one a global, the value stack, the event queue or a parameter
+change being checked refers to. Creating a string of n bytes
+
+* faults with **12** if it can never fit: n > 65535, or its cost alone is more than
+  `FS_STR_BYTES`;
+* faults with **11** if the costs of the strings in use, plus its own, are more than
+  `FS_STR_BYTES`;
+* succeeds otherwise.
+
+This rule is the whole contract: when the VM reclaims memory does not change the outcome,
+so both VMs fault at the same instruction. While an instruction or extern runs, its
+operands stay on the stack, so they are in use. (The C VM allocates from the bottom of
+string memory; when the next string doesn't fit it **collects**: it marks the strings in
+use, slides them down in order and rewrites every reference, so afterwards exactly their
+costs are taken. A pointer from `fs_str()` is therefore valid only until the VM next
+creates a string. The Python VM keeps a running total and, when it would pass the limit,
+recounts the strings in use.)
+
+`fs_post` copies the host's string arguments into string memory (the queue entry is reserved
 first, so the strings already copied are roots); if there is no room the event is not
 queued and fault 11 or 12 is reported like a queue-full fault 7. A posted argument of the
 wrong type is refused (`FS_ERR_ARG`) without a fault.
@@ -658,10 +677,10 @@ int  fs_set_params(fs_vm *vm, const int *params, const fs_value *values, int n, 
 | `FS_ERR_RANGE` (-15) | a value outside its parameter's range | the parameter |
 | `FS_ERR_RULE` (-16) | a rule is broken | the rule (0-based): `fs_rule_message` |
 | `FS_ERR_FAULT` (-17) | the check routine faulted | the fault code |
-| `FS_ERR_MEM` | no string slot for a `str` value (11), or it is too long (12) | the fault code |
+| `FS_ERR_MEM` | no room in string memory for a `str` value (11), or it can never fit (12) | the fault code |
 
 A rejected change reports no fault to `on_fault` (the host gets the reason from the
-result). `str` values are copied into string slots, like `fs_post`'s arguments. The checks
+result). `str` values are copied into string memory, like `fs_post`'s arguments. The checks
 are made in this order: busy; each value in turn (`FS_ERR_ARG`, `FS_ERR_MEM`); each value's
 range in turn; the rules. `fs_load` refuses an image with more than `FS_MAX_PARAMS`
 parameters (`FS_ERR_LIMIT`; default 16, the compiler allows 64; `flowscript size` gives a
@@ -779,7 +798,7 @@ Every instruction is a 1-byte opcode followed by its operands.
 | BAND BOR BXOR | 26–28 | – | a b → r | ints |
 | BNOT | 29 | – | a → r | int |
 | SHL SHR | 2A 2B | – | a b → r | ints |
-| CONCAT | 2C | – | a b → s | two strs → a new string (slot) |
+| CONCAT | 2C | – | a b → s | two strs → a new string (in string memory) |
 | EQ NE LT LE GT GE | 30–35 | – | a b → b | two values of one type (str: bytewise; bool: EQ NE only) |
 | NOT | 36 | – | a → b | bool or int, `not a` |
 | BOOL | 37 | – | a → b | bool or int, `a != 0` |
@@ -1047,6 +1066,11 @@ event fill(int side, float price, float size_lots)
   `fsd`, the runner daemon, binds externs by these kinds (FSD.md).
 * The tags change nothing in a script. Scripts declare their externs and events as
   before, and the compiler doesn't read profiles.
+* **Limits.** `@limits NAME=N ...` in the profile's own note (above `flow`) states the
+  host VM's limits. The only one so far is `str_bytes`, its string memory (`FS_STR_BYTES`,
+  7.1; 1152 if not stated). `flowscript run --board B` / `--host H.fsh` runs scripts with
+  them, so a desktop run faults where the host would. The ESP32 boards' profile says
+  `# @limits str_bytes=8192`.
 
 **Checking a script.** A script fits a host when:
 

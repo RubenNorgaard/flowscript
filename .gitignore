@@ -9,6 +9,7 @@ c/fsrun-nofloat
 c/fsrun-notime-nostr
 c/fsrun-min
 c/fsrun-notext
+c/fsrun-tinystr
 build/
 dist/
 *.egg-info/

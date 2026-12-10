@@ -3,7 +3,7 @@ reference VM and the trace format; c/flowscript.c implements the same rules bit 
 
     int    32-bit signed, wrap-around (intops.py)
     float  IEEE 754 double
-    str    immutable byte string (UTF-8 by convention), at most STR_LEN bytes at run time
+    str    immutable byte string (UTF-8 by convention); run-time strings share STR_BYTES
     time   milliseconds since 1970-01-01T00:00:00Z (int64, UTC, proleptic Gregorian)
     bool   true or false (Python bool)
 
@@ -26,8 +26,19 @@ TYPE_NAMES = ["int", "float", "str", "time", "nothing", "bool"]
 TYPE_CODES = {"int": INT, "float": FLOAT, "str": STR, "time": TIME, "bool": BOOL}
 
 DAY_MS = 86400000
-STR_LEN = 64                       # default max bytes of a run-time string (FS_STR_LEN)
-STR_SLOTS = 16                     # default run-time string slots (FS_STR_SLOTS)
+STR_BYTES = 1152                   # default memory for run-time strings (FS_STR_BYTES): 16 x 64 bytes
+STR_MAX = 0xFFFF                   # the longest string (its length is a u16)
+
+
+def str_cost(n):
+    """The string memory a run-time string of n bytes takes (SPEC 7.1): a 4-byte header,
+    the bytes and a NUL, rounded up to 4 (FS_STR_COST)."""
+    return 4 + 4 * ((n + 4) // 4)
+
+
+def str_bytes_of(str_slots=16, str_len=64):
+    """The memory the old FS_STR_SLOTS x FS_STR_LEN settings give (deprecated)."""
+    return str_slots * str_cost(str_len)
 
 
 class ValueFault(Exception):
@@ -42,12 +53,13 @@ TYPE_MISMATCH, OUT_OF_STRINGS, STRING_TOO_LONG, BAD_VALUE = 10, 11, 12, 13
 
 
 class Str:
-    """A string value. `slot` is the VM string slot holding it (None: constant)."""
-    __slots__ = ("b", "slot")
+    """A string value. `rt`: made at run time, in the VM's string memory (False: a constant).
+    Run-time strings are told apart by identity, as the C VM tells them by address."""
+    __slots__ = ("b", "rt")
 
-    def __init__(self, b, slot=None):
+    def __init__(self, b, rt=False):
         self.b = b if isinstance(b, bytes) else str(b).encode("utf-8")
-        self.slot = slot
+        self.rt = rt
 
     @property
     def text(self):

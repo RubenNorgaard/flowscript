@@ -20,8 +20,9 @@ fsd: fsd.c fs_text.c fs_text.h flowscript.c flowscript.h
 	$(CC) $(CFLAGS) $(FSD_FLAGS) -Werror -o $@ fsd.c fs_text.c flowscript.c -lm
 
 # the device runtime on a desktop (fsdev.c with the "sim" board): tests, trying scripts
+# the "sim" board: the ESP32 boards' limits (flowscript/boards/esp32_devkit.fsh @limits)
 fsdev-sim: fsdev_sim.c fsdev.c fsdev.h fsble.c fsble.h fswifi.c fswifi.h fs_text.c fs_text.h flowscript.c flowscript.h
-	$(CC) $(ASANFLAGS) -Werror -o $@ fsdev_sim.c fsdev.c fsble.c fswifi.c fs_text.c flowscript.c -lm
+	$(CC) $(ASANFLAGS) -DFS_STR_BYTES=8192 -Werror -o $@ fsdev_sim.c fsdev.c fsble.c fswifi.c fs_text.c flowscript.c -lm
 
 fsd-asan: fsd.c fs_text.c fs_text.h flowscript.c flowscript.h
 	$(CC) $(ASANFLAGS) $(FSD_FLAGS) -Werror -o $@ fsd.c fs_text.c flowscript.c -lm
@@ -48,7 +49,11 @@ fsrun-notext: fsrun.c flowscript.c flowscript.h
 fsrun-min: fsrun.c flowscript.c flowscript.h
 	$(CC) $(ASANFLAGS) -DFS_NO_FLOAT -DFS_NO_TIME -DFS_NO_STR -DFS_NO_TEXT -Werror -o $@ fsrun.c flowscript.c
 
-VARIANTS = fsrun-nofloat fsrun-notime-nostr fsrun-notext fsrun-min
+# A small string memory: the collector runs often (conformance: against flowscript run --str-bytes)
+fsrun-tinystr: fsrun.c flowscript.c flowscript.h
+	$(CC) $(ASANFLAGS) -DFS_STR_BYTES=256 -Werror -o $@ fsrun.c flowscript.c -lm
+
+VARIANTS = fsrun-nofloat fsrun-notime-nostr fsrun-notext fsrun-min fsrun-tinystr
 
 # every combination of the switches must compile without warnings
 switches:

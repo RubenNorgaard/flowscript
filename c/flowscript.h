@@ -7,9 +7,9 @@
  * Build with -ffp-contract=off so float results match the Python VM bit for bit.
  *
  * Values are typed (fs_value): int (int32), float (double), str and time
- * (int64 ms since 1970-01-01T00:00:00Z).  Run-time strings live in a fixed pool
- * of FS_STR_SLOTS slots of FS_STR_LEN bytes inside fs_vm; unused ones are
- * reclaimed (mark and sweep over globals, stack and queue) when the pool is full.
+ * (int64 ms since 1970-01-01T00:00:00Z).  Run-time strings live in FS_STR_BYTES of
+ * string memory inside fs_vm, any length and any number of them; when it is full the
+ * strings nothing refers to any more are reclaimed and the rest compacted (SPEC 7.1).
  *
  * ---------------------------------------------------------------------------
  * Typical use
@@ -89,12 +89,25 @@ extern "C" {
 #ifndef FS_MAX_EVENT_ARGS
 #define FS_MAX_EVENT_ARGS 8
 #endif
+/* Memory for strings made at run time (SPEC 7.1).  A string of n bytes costs
+ * FS_STR_COST(n): a 4-byte header, the bytes and a NUL, rounded up to 4.  At most
+ * 262140.  The old FS_STR_SLOTS x FS_STR_LEN settings still work (deprecated): they
+ * give the memory those slots would have held. */
+#define FS_STR_COST(n) (4u + 4u * (((unsigned long)(n) + 4u) / 4u))
+#ifndef FS_STR_BYTES
+#if defined(FS_STR_SLOTS) || defined(FS_STR_LEN)
 #ifndef FS_STR_SLOTS
-#define FS_STR_SLOTS 16         /* run-time strings alive at once           */
+#define FS_STR_SLOTS 16
 #endif
 #ifndef FS_STR_LEN
-#define FS_STR_LEN 64           /* bytes per run-time string (+ a NUL)      */
+#define FS_STR_LEN 64
 #endif
+#define FS_STR_BYTES (FS_STR_SLOTS * FS_STR_COST(FS_STR_LEN))
+#else
+#define FS_STR_BYTES 1152    /* what 16 strings of 64 bytes take */
+#endif
+#endif
+#define FS_STR_WORDS ((unsigned)(FS_STR_BYTES) / 4u)
 
 /* ---- optional features ---------------------------------------------------
  * Define any of these to leave a feature out of the VM: less code, and smaller
@@ -181,8 +194,9 @@ extern "C" {
                                        pending transition and queue are dropped */
 #define FS_FAULT_TYPE           10  /* a value of the wrong type (bad bytecode, or an
                                        extern returned the wrong type)          */
-#define FS_FAULT_NO_STRINGS     11  /* every string slot is in use              */
-#define FS_FAULT_STR_LONG       12  /* a string longer than FS_STR_LEN          */
+#define FS_FAULT_NO_STRINGS     11  /* the strings in use fill FS_STR_BYTES     */
+#define FS_FAULT_STR_LONG       12  /* a string that can never fit: FS_STR_COST(n) >
+                                       FS_STR_BYTES, or more than 65535 bytes   */
 #define FS_FAULT_VALUE          13  /* invalid conversion: int("x"), time(2026, 13, 1), ... */
 
 /* ---- values ------------------------------------------------------------------ */
@@ -207,7 +221,7 @@ typedef struct {
 #if FS_HAS_TIME
         int64_t t;              /* FS_TIME: ms since 1970-01-01T00:00:00Z (UTC)    */
 #endif
-        int32_t s;              /* FS_STR: >= 0 image string, < 0 run-time slot   */
+        int32_t s;              /* FS_STR: >= 0 image string, < 0 run-time string */
 #if FS_HAS_STR
         const char *c;          /* FS_CSTR                                        */
 #endif
@@ -223,7 +237,7 @@ static inline fs_value fs_float(double f) { fs_value v; v.type = FS_FLOAT; v.as.
 static inline fs_value fs_time(int64_t ms) { fs_value v; v.type = FS_TIME; v.as.t = ms; return v; }
 #endif
 #if FS_HAS_STR
-/* A C string handed to the VM, which copies it into a string slot (the pointer
+/* A C string handed to the VM, which copies it into string memory (the pointer
  * only has to be valid until the extern returns / fs_post returns). */
 static inline fs_value fs_cstr(const char *s) { fs_value v; v.type = FS_CSTR; v.as.c = s ? s : ""; return v; }
 #endif
@@ -294,13 +308,6 @@ typedef struct {
     uint16_t event;
     uint8_t  types[FS_MAX_EVENT_ARGS];  /* type tag of each argument     */
 } fs_qentry;
-
-typedef struct {
-    uint16_t len;
-    uint8_t  used;
-    uint8_t  mark;
-    char     data[FS_STR_LEN + 1];      /* NUL terminated */
-} fs_strslot;
 
 typedef struct {
     uint8_t active;
@@ -402,7 +409,10 @@ struct fs_vm {
     uint8_t  obs_dirty[(FS_MAX_GLOBALS + 7) / 8];  /* observing: globals changed, not sent yet */
 #endif
 #if FS_HAS_STR
-    fs_strslot strs[FS_STR_SLOTS];
+    uint32_t str_top;                   /* string memory in use, in 4-byte words */
+    uint32_t strmem[FS_STR_WORDS];      /* per string: a header word (length; the
+                                           collector's forwarding address in the high
+                                           half), then the bytes and a NUL */
 #endif
 };
 
@@ -428,7 +438,7 @@ const char *fs_rule_message(const fs_vm *vm, int r);     /* NULL if unknown     
  *   FS_ERR_RANGE  a value outside its range            *why = the parameter
  *   FS_ERR_RULE   a rule is broken                     *why = the rule (fs_rule_message)
  *   FS_ERR_FAULT  the check routine faulted            *why = the fault code
- *   FS_ERR_MEM    no string slot / text too long       *why = the fault code (11/12)
+ *   FS_ERR_MEM    no string memory / text too long     *why = the fault code (11/12)
  * A rejection reports no fault to on_fault. */
 int  fs_set_params(fs_vm *vm, const int *params, const fs_value *values, int n, int *why);
 
@@ -551,9 +561,11 @@ int  fs_extern_ret(const fs_vm *vm, int idx);          /* type, FS_NONE_TYPE, -1
 
 /* ---- values -------------------------------------------------------------------- */
 /* The bytes of a str value (NUL terminated), or NULL if v is not a valid string.
- * Valid until the VM next allocates a string (copy it to keep it). */
+ * Valid until the VM next makes a string: the collector moves strings (copy it to
+ * keep it).  The same goes for a run-time str value itself: give the VM text as
+ * FS_CSTR, not as a str value kept from earlier. */
 const char *fs_str(const fs_vm *vm, fs_value v, uint16_t *len_out);
-/* The empty string (no slot needed). */
+/* The empty string (takes no string memory). */
 fs_value fs_empty_str(void);
 /* Canonical text of a value, as in the traces: 12, 2.5, "a\n", 2026-11-01T12:00:00.000Z
  * (an FS_CSTR is shown like a str).
@@ -567,7 +579,10 @@ int  fs_parse_float(const char *s, size_t len, double *out);
 #if FS_HAS_TIME
 int  fs_parse_time(const char *s, size_t len, int64_t *out);
 #endif
+/* Run-time strings in string memory, and the bytes they take (both include strings
+ * nothing refers to any more, until the next collection). */
 int  fs_strings_in_use(const fs_vm *vm);
+long fs_str_bytes_used(const fs_vm *vm);
 /* Index of the extern currently being called (valid inside fs_extern_fn). */
 int  fs_current_extern(const fs_vm *vm);
 

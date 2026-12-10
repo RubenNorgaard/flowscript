@@ -292,6 +292,7 @@ class Session:
             "timers": [],
             "values": {str(k): jv(v) for k, v in self.values.items()},
             "strings_in_use": vm.strings_in_use(),
+            "str_bytes_used": vm.str_used, "str_bytes": vm.str_bytes,
             "steps": vm.steps if vm.active else 0,
             "total_steps": self.total_steps,
             "log": self.log[-200:],

@@ -17,8 +17,7 @@ QUEUE_SIZE = 16
 BUDGET = 10000
 LEAVING = -2             # timer owner while its state is being left (see dispatch)
 MAX_CHAIN = 256          # dispatches in a row without the VM becoming idle
-STR_SLOTS = V.STR_SLOTS  # run-time strings alive at once
-STR_LEN = V.STR_LEN      # bytes per run-time string
+STR_BYTES = V.STR_BYTES  # memory for run-time strings
 # The check routine (SPEC 4.5) only computes: an instruction that would change the program or
 # reach the host (only in a corrupt image) faults with 5 there.  BUILTIN 11 is now().
 CHECK_FORBIDDEN = {0x11, 0x53, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68}
@@ -80,7 +79,7 @@ class VM:
 
     def __init__(self, prog, externs=None, on_emit=None, on_fault=None, on_timer=None, on_log=None, record=None,
                  stack_size=STACK_SIZE, max_frames=MAX_FRAMES, queue_size=QUEUE_SIZE, budget=BUDGET,
-                 max_chain=MAX_CHAIN, str_slots=STR_SLOTS, str_len=STR_LEN, clock=None, observe=None):
+                 max_chain=MAX_CHAIN, str_bytes=None, clock=None, observe=None, str_slots=None, str_len=None):
         from . import record as R
         if isinstance(prog, (bytes, bytearray)):
             self.image_hash = R.image_hash(prog)
@@ -113,8 +112,13 @@ class VM:
         self.queue_size = queue_size
         self.budget = budget
         self.max_chain = max_chain
-        self.str_slots = str_slots
-        self.str_len = str_len
+        if str_bytes is None:                  # str_slots/str_len: the old settings (deprecated)
+            str_bytes = (STR_BYTES if str_slots is None and str_len is None
+                         else V.str_bytes_of(16 if str_slots is None else str_slots,
+                                             64 if str_len is None else str_len))
+        self.str_bytes = str_bytes
+        self.heap = {}            # run-time strings in string memory: id -> Str, oldest first
+        self.str_used = 0         # the memory they take (FS_STR_BYTES counts against this)
         self.clock = clock
         self.bound = []
         for ext in prog.externs:
@@ -150,11 +154,8 @@ class VM:
         n = len(self.prog.param_info) if keep_params else 0
         params = self.globals[:n]
         self.globals = list(self.prog.globals)
-        self.pool = [None] * self.str_slots   # run-time strings: slot -> bytes, None = free
         for i, v in enumerate(params):
-            if isinstance(v, Str) and v.slot is not None:
-                self.pool[v.slot] = v.b       # a parameter's run-time string keeps its slot
-            self.globals[i] = v
+            self.globals[i] = v                # a parameter's run-time string stays
         self.started = False
         self.stack = []
         self.frames = []          # [return_pc, base]
@@ -172,6 +173,7 @@ class VM:
         self.cur_pc = -1
         self.faults = 0
         self.chain = 0            # dispatches since the VM was last idle
+        self.collect()            # only the parameters' strings stay
 
     # -- host API ------------------------------------------------------------------
     def start(self):
@@ -283,7 +285,7 @@ class VM:
             raise V.ValueFault(V.TYPE_MISMATCH)
         if vt == INT:
             return wrap(int(v))
-        if vt == STR and v.slot is not None and self.pool[v.slot] is None:
+        if vt == STR and v.rt and self.heap.get(id(v)) is not v:
             raise V.ValueFault(V.TYPE_MISMATCH)       # a stale run-time string
         return v
 
@@ -394,34 +396,37 @@ class VM:
 
     # -- strings -------------------------------------------------------------------------
     def alloc(self, b):
-        """A new run-time string. Raises ValueFault 12 (too long) or 11 (no free slot)."""
-        if len(b) > self.str_len:
+        """A new run-time string (SPEC 7.1). Raises ValueFault 12 (can never fit) or 11 (the
+        strings in use leave no room for it)."""
+        need = V.str_cost(len(b))
+        if len(b) > V.STR_MAX or need > self.str_bytes:
             raise V.ValueFault(V.STRING_TOO_LONG)
-        for attempt in (0, 1):
-            for i, used in enumerate(self.pool):
-                if used is None:
-                    self.pool[i] = b
-                    return Str(b, i)
-            if attempt == 0:
-                self.collect()
-        raise V.ValueFault(V.OUT_OF_STRINGS)
+        if self.str_used + need > self.str_bytes:
+            self.collect()
+            if self.str_used + need > self.str_bytes:
+                raise V.ValueFault(V.OUT_OF_STRINGS)
+        s = Str(b, True)
+        self.heap[id(s)] = s
+        self.str_used += need
+        return s
 
     def collect(self):
-        """Mark and sweep: free every slot not referenced by a global, the stack or the queue."""
+        """Keep the run-time strings a global, the stack or the queue refers to; the memory in
+        use becomes exactly theirs (the C VM compacts)."""
         live = set()
         for v in self.globals + self.stack + list(self._roots):
-            if isinstance(v, Str) and v.slot is not None:
-                live.add(v.slot)
+            if isinstance(v, Str) and v.rt:
+                live.add(id(v))
         for _ev, args in self.queue:
             for v in args:
-                if isinstance(v, Str) and v.slot is not None:
-                    live.add(v.slot)
-        for i in range(len(self.pool)):
-            if i not in live:
-                self.pool[i] = None
+                if isinstance(v, Str) and v.rt:
+                    live.add(id(v))
+        self.heap = {k: s for k, s in self.heap.items() if k in live}
+        self.str_used = sum(V.str_cost(len(s.b)) for s in self.heap.values())
 
     def strings_in_use(self):
-        return sum(1 for b in self.pool if b is not None)
+        """Run-time strings in string memory (until the next collection, also garbage)."""
+        return len(self.heap)
 
     def timer_index(self, timer):
         if isinstance(timer, str):

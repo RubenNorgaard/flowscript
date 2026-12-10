@@ -154,7 +154,7 @@ class Machine:
               also adds a full picture to it.
     params:   {name: value} for the program's parameters, set before the start (ParamError if
               the values are rejected: see set_params)
-    limits:   VM limits (stack_size, queue_size, budget, str_slots, str_len, ...), defaulting
+    limits:   VM limits (stack_size, queue_size, budget, str_bytes, ...), defaulting
               to the C VM's defaults so a script that runs here also runs there.
     """
 

@@ -448,9 +448,10 @@ Settings come in as parameters (`param`, with `require` rules; see above).
 and the operators `or xor and not == != < <= > >= | ^ & << >> + - * / % ~`. That is the
 whole language. See [SPEC.md](https://github.com/RubenNorgaard/flowscript/blob/main/SPEC.md) for the exact semantics and the bytecode format.
 
-Strings made at run time live in a fixed pool of slots inside the VM (`FS_STR_SLOTS` ×
-`FS_STR_LEN` bytes, default 16 × 64), reclaimed by a mark-and-sweep pass when the pool is
-full: no heap, and running out is a fault like any other. `examples/pct_pid.fs` is a
+Strings made at run time share one block of string memory inside the VM (`FS_STR_BYTES`,
+default 1152 bytes; 8 KB on the ESP32 boards): any length and any number of them, as long
+as the strings in use fit. When it is full, the VM reclaims the strings nothing refers to
+and compacts the rest. There is no heap, and running out is a fault like any other. `examples/pct_pid.fs` is a
 larger program (a PID-steered market-making controller) using floats and times.
 
 | Statement | Flowchart symbol |
@@ -695,7 +696,7 @@ Define these when building the C VM to leave out what your programs never use:
 |---|---|---|
 | `FS_NO_FLOAT` | `float` values, the float built-ins, soft-float and libm | everything else; no `-lm` needed |
 | `FS_NO_TIME` | `time` values, `now()` and the date built-ins | `start t every 30s` (timers are not times) |
-| `FS_NO_STR` | strings made at run time: `+` on strings, `str()`, `substr()`, `str` results and event arguments from the host, the string slots | string literals, e.g. `log("started", 3)`, `len()` and `find()` on them |
+| `FS_NO_STR` | strings made at run time: `+` on strings, `str()`, `substr()`, `str` results and event arguments from the host, the string memory | string literals, e.g. `log("started", 3)`, `len()` and `find()` on them |
 | `FS_NO_TEXT` | text conversion of floats and times in scripts: `str(float)`, `str(time)`, `float("...")`, `time("...")` | both types and all their arithmetic; `int` to and from text |
 
 The compiler records in the image which of these a program needs, and `fs_load()`
@@ -738,9 +739,9 @@ debugger's bytecode pane) shows the three budgets separately:
 * **RAM** (`sizeof(fs_vm)`): computed for the defaults and for the smallest `FS_*`
   settings this program runs with. Stack and call depth come from a worst-case analysis of
   the bytecode; the report prints ready-to-use `-D` build flags, including the feature
-  switches. For the GPS example that is 440 bytes instead of 6,320: it uses no floats,
+  switches. For the GPS example that is 440 bytes instead of 6,360: it uses no floats,
   times or run-time strings, so those switches apply, a stored value is 5 bytes and
-  there are no string slots. These settings are also load-time limits, so size them
+  there is no string memory. These settings are also load-time limits, so size them
   for the largest program you plan to download. Recursion has no static bound and keeps
   the defaults.
 * **C VM code**: independent of the program, but set by the feature switches: about

@@ -15,5 +15,6 @@ idf_component_register(
     PRIV_REQUIRES bt esp_wifi esp_netif esp_event lwip mdns)
 
 target_compile_definitions(${COMPONENT_LIB} PUBLIC
-    FS_MAX_PARAMS=${CONFIG_FLOWSCRIPT_MAX_PARAMS})
+    FS_MAX_PARAMS=${CONFIG_FLOWSCRIPT_MAX_PARAMS}
+    FS_STR_BYTES=${CONFIG_FLOWSCRIPT_STR_BYTES})
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-unused-function)

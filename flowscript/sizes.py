@@ -16,7 +16,7 @@ from .values import BUILTINS, template_args
 DEFAULTS = {
     "FS_STACK_SIZE": 64, "FS_MAX_FRAMES": 16, "FS_QUEUE_SIZE": 16, "FS_MAX_EXTERNS": 64,
     "FS_MAX_GLOBALS": 256, "FS_MAX_TIMERS": 16, "FS_MAX_EVENT_ARGS": 8,
-    "FS_STR_SLOTS": 16, "FS_STR_LEN": 64, "FS_MAX_PARAMS": 16,
+    "FS_STR_BYTES": 1152, "FS_MAX_PARAMS": 16,
 }
 SWITCHES = ("FS_NO_FLOAT", "FS_NO_TIME", "FS_NO_STR", "FS_NO_TEXT")   # c/flowscript.h switches
 # VM code + constants in bytes kept by a Cortex-M4 link (clang -Os, --gc-sections; the host
@@ -119,7 +119,6 @@ def fs_vm_size(cfg, ptr=4):
     csize, calign = cell_layout(cfg)
     qentry, qalign = queue_entry_layout(cfg)
     timer, talign = _layout([u8, u8, (2, 2), i32, (8, 8)])
-    strslot, salign = _layout([u16, u8, u8, (cfg["FS_STR_LEN"] + 1, 1)])
     fields = [P, P] + [P] * 11 + [i32, i32] + [u16] * 13 + [u8]         # ..., code_size, image_hash
     fields += [(ptr * cfg["FS_MAX_EXTERNS"], ptr), P, P, P, P]      # bound, on_emit/fault/timer/log
     fields += [] if cfg.get("FS_NO_RECORD") else [P, P, P]           # on_record, on_observe, obs_ops
@@ -136,12 +135,12 @@ def fs_vm_size(cfg, ptr=4):
                (cfg["FS_MAX_GLOBALS"], 1), (cfg["FS_STACK_SIZE"], 1)]     # gtypes, stypes
     fields += [] if cfg.get("FS_NO_RECORD") else [((cfg["FS_MAX_GLOBALS"] + 7) // 8, 1)]   # obs_dirty
     if not cfg.get("FS_NO_STR"):
-        fields.append((strslot * cfg["FS_STR_SLOTS"], salign))
+        fields += [i32, (cfg["FS_STR_BYTES"] // 4 * 4, 4)]           # str_top, strmem
     return _layout(fields)[0]
 
 
 def makes_strings(prog):
-    """Can this program create run-time strings (so it needs the string slots)?
+    """Can this program create run-time strings (so it needs string memory)?
     Yes if it joins strings (CONCAT), calls str() / substr(), has an extern returning
     a str or an event with a str parameter (the host's strings are copied in)."""
     return bool(features(prog) & FLAG_STR)
@@ -421,23 +420,23 @@ def size_report(prog, debug=False, image=None):
         if not needed:
             minimum[macro] = 1
     if makes_strings(prog):
-        why["FS_STR_SLOTS"] = why["FS_STR_LEN"] = "the program makes strings: size for its data"
+        why["FS_STR_BYTES"] = "the program makes strings: size for its text"
     else:
-        minimum["FS_STR_SLOTS"] = minimum["FS_STR_LEN"] = 1
-        why["FS_STR_SLOTS"] = why["FS_STR_LEN"] = "left out with FS_NO_STR"
+        minimum["FS_STR_BYTES"] = 4
+        why["FS_STR_BYTES"] = "left out with FS_NO_STR"
     for k in ("FS_STACK_SIZE", "FS_MAX_FRAMES", "FS_MAX_GLOBALS", "FS_MAX_EXTERNS",
-              "FS_MAX_TIMERS", "FS_MAX_EVENT_ARGS", "FS_STR_SLOTS", "FS_STR_LEN", "FS_MAX_PARAMS"):
+              "FS_MAX_TIMERS", "FS_MAX_EVENT_ARGS", "FS_STR_BYTES", "FS_MAX_PARAMS"):
         if not (unbounded and k in ("FS_STACK_SIZE", "FS_MAX_FRAMES")):
             shown[k] = minimum[k]
-    if minimum.get("FS_NO_STR"):              # no slots at all: their sizes do not matter
-        shown["FS_STR_SLOTS"] = shown["FS_STR_LEN"] = None
+    if minimum.get("FS_NO_STR"):              # no string memory at all: its size does not matter
+        shown["FS_STR_BYTES"] = None
     flags = ["-D%s" % sw["macro"] for sw in switches if sw["allowed"]]
     why["FS_QUEUE_SIZE"] = "depends on how many events the host posts between runs"
     ram = {
         "rows": [{"macro": k, "default": DEFAULTS[k], "minimum": shown[k], "why": why.get(k, "")}
                  for k in ("FS_STACK_SIZE", "FS_MAX_FRAMES", "FS_MAX_GLOBALS", "FS_MAX_EXTERNS",
-                           "FS_MAX_TIMERS", "FS_MAX_EVENT_ARGS", "FS_MAX_PARAMS", "FS_STR_SLOTS",
-                           "FS_STR_LEN", "FS_QUEUE_SIZE")],
+                           "FS_MAX_TIMERS", "FS_MAX_EVENT_ARGS", "FS_MAX_PARAMS", "FS_STR_BYTES",
+                           "FS_QUEUE_SIZE")],
         "default_bytes": fs_vm_size(DEFAULTS),
         "minimum_bytes": fs_vm_size(minimum),
         "queue_entry_bytes": queue_entry_layout(minimum)[0],

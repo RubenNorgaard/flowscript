@@ -410,7 +410,8 @@ class Types(unittest.TestCase):
         vm, trace = run(src, [("go", 500)])
         self.assertEqual(trace, [])
         self.assertEqual(vm.globals[0].text, "1-1")
-        self.assertLessEqual(vm.strings_in_use(), 16)  # garbage is reclaimed when the slots run out
+        self.assertLessEqual(vm.str_used, vm.str_bytes)  # garbage is reclaimed when memory runs out
+        self.assertLess(vm.strings_in_use(), 1500)
         vm.collect()
         self.assertEqual(vm.strings_in_use(), 1)
 
@@ -421,8 +422,10 @@ class Types(unittest.TestCase):
         self.assertEqual((vm.globals[0], vm.globals[1].text, vm.globals[2]), (2.0, "hi", Time(5)))
         with self.assertRaises(TypeError):
             vm.post("e", "no", "x", Time(0))
-        vm.post("e", 1.0, "x" * 65, Time(0))          # too long: fault 12, not queued
+        vm.post("e", 1.0, "x" * 1300, Time(0))        # can never fit: fault 12, not queued
         self.assertEqual(len(vm.queue), 0)
+        vm.post("e", 1.0, "x" * 1000, Time(0))        # long, but it fits
+        self.assertEqual(len(vm.queue), 1)
 
     def test_clock(self):
         src = "time t\nstate main:\n  on boot:\n    t = now()\n"

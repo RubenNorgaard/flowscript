@@ -16,7 +16,7 @@
 
 static fs_vm vm;
 static fs_value stub_value[FS_MAX_EXTERNS];
-static char stub_text[FS_MAX_EXTERNS][256];
+static char stub_text[FS_MAX_EXTERNS][4096];
 static int stub_set[FS_MAX_EXTERNS];
 static int64_t clock_ms;
 static int last_state = -1;
@@ -444,7 +444,7 @@ static int split_words(char *line, char **w)
 /* "params NAME VALUE ..." / "preset ...": one parameter change; a rejection is traced */
 static void set_params(char **w, int n)
 {
-    static char bufs[MAX_WORDS / 2][1024];
+    static char bufs[MAX_WORDS / 2][4096];
     int ids[MAX_WORDS / 2], k, m = 0, why = 0, rc;
     fs_value vals[MAX_WORDS / 2];
     for (k = 1; k + 1 < n; k += 2) {
@@ -509,7 +509,7 @@ static void exec_line(char *line)
             stub_set[i] = 1;
         }
     } else if (strcmp(w[0], "post") == 0) {
-        static char bufs[FS_MAX_EVENT_ARGS][1024];
+        static char bufs[FS_MAX_EVENT_ARGS][4096];
         fs_value args[FS_MAX_EVENT_ARGS];
         int ev, argc;
         if (n < 2)

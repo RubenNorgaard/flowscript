@@ -26,16 +26,29 @@ static void outf(fsdev *d, const char *fmt, ...)
         d->port->write(buf, (size_t)n, d->port->user);
 }
 
-/* "#FR = KEY " + value + "\n" */
+/* "#FR = KEY " + value + "\n", in a heap block of just the right size.  Without the heap
+ * for it, the value is cut and ends in "..." (a whole one is a token, a quoted string or "-"). */
 static void out_value_line(fsdev *d, const char *prefix, fs_value v)
 {
-    char buf[FS_STR_LEN * 4 + 96];
-    int n = snprintf(buf, sizeof buf, "%s", prefix);
-    n += fs_format(&d->vm, v, buf + n, (int)sizeof buf - n - 2);
-    if (n > (int)sizeof buf - 2)
-        n = (int)sizeof buf - 2;
+    char small[128], one[1], *buf;
+    int p = (int)strlen(prefix), m = fs_format(&d->vm, v, one, 1), cap = p + m + 2, n;
+    buf = malloc((size_t)cap);
+    if (!buf) {
+        buf = small;
+        cap = (int)sizeof small;
+    }
+    n = snprintf(buf, (size_t)cap, "%s", prefix);
+    if (n > cap - 2)
+        n = cap - 2;
+    n += fs_format(&d->vm, v, buf + n, cap - n - 1);
+    if (n > cap - 2) {                          /* cut: only without the heap */
+        n = cap - 2;
+        memcpy(buf + n - 3, "...", 3);
+    }
     buf[n++] = '\n';
     d->port->write(buf, (size_t)n, d->port->user);
+    if (buf != small)
+        free(buf);
 }
 
 static const char *state_name(fsdev *d)
@@ -82,19 +95,38 @@ static void on_observe(fs_vm *vm, const uint8_t *data, int len, int end, void *u
     char piece[FS_RECORD_TEXT_MAX];
     int n = fs_record_text(data, len, end, &d->obs_in, piece);
     (void)vm;
-    if (d->obs_len + n > (int)sizeof d->obs)
+    if (!d->obs || d->obs_over || d->obs_len + n > FSDEV_FRAME_MAX)
         d->obs_over = 1;                            /* too big for the buffer: dropped */
-    else {
+    else
         memcpy(d->obs + d->obs_len, piece, (size_t)n);
-        d->obs_len += n;
-    }
+    d->obs_len += n;                                /* counted on, for the notice */
     if (end) {
         if (!d->obs_over)
             d->port->write(d->obs, (size_t)d->obs_len, d->port->user);
+        else
+            outf(d, "#FN frame-dropped %d\n", d->obs_len);
         d->obs_len = d->obs_over = 0;
     }
 }
 #endif
+
+/* The frame buffer, from the heap while observing.  Returns 0, or -1 if the heap has no
+ * room for it (then nothing is observed). */
+static int obs_buffer(fsdev *d)
+{
+    if (d->observing && !d->obs) {
+        d->obs = malloc(FSDEV_FRAME_MAX);
+        d->obs_len = d->obs_over = d->obs_in = 0;
+        if (!d->obs) {
+            d->observing = 0;
+            return -1;
+        }
+    } else if (!d->observing && d->obs) {
+        free(d->obs);
+        d->obs = NULL;
+    }
+    return 0;
+}
 
 static void set_sinks(fsdev *d)
 {
@@ -112,7 +144,7 @@ static void params_text(fsdev *d, char *buf, size_t cap)
     size_t len = 0;
     buf[0] = 0;
     for (i = 0; i < n; i++) {
-        char v[FS_STR_LEN * 4 + 8];
+        static char v[FSDEV_LINE_MAX];
         int k;
         fs_format(&d->vm, fs_param(&d->vm, i), v, (int)sizeof v);
         k = snprintf(buf + len, cap - len, "%s %s\n", fs_param_name(&d->vm, i), v);
@@ -132,10 +164,24 @@ static void save_params(fsdev *d)
         d->port->kv_set("params", buf, strlen(buf), d->port->user);
 }
 
+/* The text values of one request decode into one buffer: their text is never longer than
+ * the line they came in (the saved parameters are shorter than a line too). */
+static char val_text[FSDEV_LINE_MAX + FS_MAX_EVENT_ARGS + FS_MAX_PARAMS];
+
+static int parse_value(int type, const char *word, size_t *used, fs_value *out)
+{
+    char *b = val_text + *used;
+    if (fst_parse_value(type, word, b, (int)(sizeof val_text - *used), out))
+        return -1;
+    if (out->type == FS_CSTR)
+        *used += strlen(b) + 1;
+    return 0;
+}
+
 /* "NAME VALUE" lines: those that still fit the image (all at once, else one by one) */
 static void apply_params(fsdev *d, char *text)
 {
-    static char bufs[8][FS_STR_LEN + 1];
+    size_t used = 0;
     int ids[FS_MAX_PARAMS], n = 0, why, k;
     fs_value vals[FS_MAX_PARAMS];
     char *line = text;
@@ -145,7 +191,7 @@ static void apply_params(fsdev *d, char *text)
         if (nl)
             *nl = 0;
         if (fst_split_words(line, w, 3) == 2 && (p = fs_param_id(&d->vm, w[0])) >= 0 &&
-            fst_parse_value(fs_param_type(&d->vm, p), w[1], bufs[n % 8], (int)sizeof bufs[0], &vals[n]) == 0)
+            parse_value(fs_param_type(&d->vm, p), w[1], &used, &vals[n]) == 0)
             ids[n++] = p;
         line = nl ? nl + 1 : NULL;
     }
@@ -208,6 +254,8 @@ int fsdev_init(fsdev *d, const fsdev_port *port, const uint8_t *fallback, size_t
     }
     if (port->kv_get && port->kv_get("observe", params, 1, port->user) == 1 && params[0] == '1') {
         d->observing = 1;                       /* a viewer keeps following across reboots and sleep */
+        if (obs_buffer(d) != 0)
+            outf(d, "#FN observe-off nomem %d\n", FSDEV_FRAME_MAX);
         set_sinks(d);
     }
     return 0;
@@ -280,6 +328,7 @@ static void req_status(fsdev *d)
     char line[96];
     outf(d, "#FR = run %s\n", !d->loaded ? "none" : d->running ? "running" : "stopped");
     outf(d, "#FR = board %s\n", d->port->board ? d->port->board : "-");
+    outf(d, "#FR = limit str_bytes %lu\n", (unsigned long)FS_STR_BYTES);
     if (!d->loaded) {
         out(d, "#FR ok\n");
         return;
@@ -300,12 +349,14 @@ static void req_status(fsdev *d)
     for (i = 0; i < d->n_faults; i++)
         outf(d, "#FR = fault %d %d %s\n", d->faults[i].code, d->faults[i].pc,
              d->faults[i].state >= 0 ? fs_state_name(&d->vm, d->faults[i].state) : "-");
+    outf(d, "#FR = stat strings %d\n#FR = stat str_bytes_used %ld\n",
+         fs_strings_in_use(&d->vm), fs_str_bytes_used(&d->vm));
     outf(d, "#FR = stat faults %lu\n#FR ok\n", (unsigned long)d->vm.faults);
 }
 
 static void req_params(fsdev *d, char **w, int n)
 {
-    static char bufs[FS_MAX_PARAMS][FS_STR_LEN + 1];
+    size_t used = 0;
     int ids[FS_MAX_PARAMS], m = 0, k, why = 0, rc;
     fs_value vals[FS_MAX_PARAMS];
     if (n < 3 || n % 2 == 0 || (n - 1) / 2 > FS_MAX_PARAMS)
@@ -314,7 +365,7 @@ static void req_params(fsdev *d, char **w, int n)
         int p = fs_param_id(&d->vm, w[k]);
         if (p < 0)
             ERR("arg no parameter %s", w[k]);
-        if (fst_parse_value(fs_param_type(&d->vm, p), w[k + 1], bufs[m], (int)sizeof bufs[m], &vals[m]))
+        if (parse_value(fs_param_type(&d->vm, p), w[k + 1], &used, &vals[m]))
             ERR("arg %s: not a value of its type: %s", w[k], w[k + 1]);
         ids[m++] = p;
     }
@@ -591,7 +642,7 @@ static void request(fsdev *d, char **w, int n)
         d->running = 0;
         outf(d, "#FR ok %s\n", fsdev_start(d, NULL, 0));
     } else if (!strcmp(w[0], "post") && n >= 2) {
-        static char bufs[FS_MAX_EVENT_ARGS][FS_STR_LEN + 1];
+        size_t used = 0;
         fs_value args[FS_MAX_EVENT_ARGS];
         int ev = fs_event_id(&d->vm, w[1]), k;
         if (ev < 4)
@@ -599,7 +650,7 @@ static void request(fsdev *d, char **w, int n)
         if (n - 2 > fs_event_argc(&d->vm, ev))
             ERR("arg event %s takes %d argument(s)", w[1], fs_event_argc(&d->vm, ev));
         for (k = 0; k < n - 2; k++)
-            if (fst_parse_value(fs_event_arg_type(&d->vm, ev, k), w[2 + k], bufs[k], (int)sizeof bufs[k], &args[k]))
+            if (parse_value(fs_event_arg_type(&d->vm, ev, k), w[2 + k], &used, &args[k]))
                 ERR("arg argument %d: not a value of its type: %s", k + 1, w[2 + k]);
         if (!d->running)
             ERR("stopped the program is stopped");
@@ -610,6 +661,10 @@ static void request(fsdev *d, char **w, int n)
     } else if (!strcmp(w[0], "observe") && n == 2 && (!strcmp(w[1], "on") || !strcmp(w[1], "off"))) {
 #if FS_HAS_RECORD
         d->observing = w[1][1] == 'n';
+        if (obs_buffer(d) != 0) {
+            set_sinks(d);
+            ERR("mem no memory for observation frames (%d bytes)", FSDEV_FRAME_MAX);
+        }
         set_sinks(d);
         if (d->port->kv_set)
             d->port->kv_set("observe", d->observing ? "1" : "0", 1, d->port->user);

@@ -31,8 +31,11 @@ extern "C" {
 #define FSDEV_PROTOCOL 1
 #define FSDEV_LINE_MAX 1200     /* a request line: deploy-data carries 512 bytes as hex */
 #define FSDEV_CHUNK 512         /* bytes per deploy-data line */
-#ifndef FSDEV_FRAME_MAX
-#define FSDEV_FRAME_MAX 4096    /* an observation frame as text (a bigger one is dropped) */
+#ifndef FSDEV_FRAME_MAX         /* an observation frame as text, "#FS:" + hex: room for a
+                                   keyframe with all of string memory (a bigger one is dropped,
+                                   with a '#FN frame-dropped BYTES' notice).  Taken from the
+                                   heap only while observing. */
+#define FSDEV_FRAME_MAX (2 * FS_STR_BYTES + 4096)
 #endif
 
 typedef struct {
@@ -68,7 +71,7 @@ typedef struct {
     size_t fallback_len;
     int stage_slot;                     /* deploy in progress: its slot, -1 none */
     size_t stage_size, stage_done;
-    char obs[FSDEV_FRAME_MAX];
+    char *obs;                          /* FSDEV_FRAME_MAX bytes while observing, else NULL */
     int obs_len, obs_in, obs_over;
     struct { int code, pc, state; } faults[4];
     int n_faults;

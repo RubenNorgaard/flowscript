@@ -110,6 +110,7 @@ static double f64(uint64_t u)
 #define EMPTY_STR INT32_MIN     /* fs_value.as.s of the empty string constant */
 
 static fs_value v_str(int32_t ref) { fs_value v = fs_int(0); v.type = FS_STR; v.as.s = ref; return v; }
+#define STR_WORDS(n) (1u + ((uint32_t)(n) + 4u) / 4u)   /* a header word, the bytes, a NUL */
 
 static fs_value zero_of(int type)
 {
@@ -641,7 +642,7 @@ static int type_built(int t)
 }
 
 /* The n packed parameter types are all built.  host_str: the values come from
- * the host (event arguments), so a str would be copied into a string slot. */
+ * the host (event arguments), so a str would be copied into string memory. */
 static int types_built(uint32_t packed, int n, int host_str)
 {
     int i;
@@ -878,6 +879,9 @@ void fs_reset(fs_vm *vm)
 
 /* keep_params: the parameters (globals 0..n_params-1) keep their values, and a
  * run-time string of theirs keeps its slot (vm.py _reset) */
+#if FS_HAS_STR
+static void collect(fs_vm *vm, fs_value *pins, int npins, const char **src);
+#endif
 static void reset_vm(fs_vm *vm, int keep_params)
 {
     unsigned i, first = keep_params ? vm->n_params : 0;
@@ -898,19 +902,6 @@ static void reset_vm(fs_vm *vm, int keep_params)
         default:       gset(vm, (int)i, fs_int(s32((uint32_t)u))); break;   /* fs_load checked the type */
         }
     }
-#if FS_HAS_STR
-    {
-        uint8_t keep[FS_STR_SLOTS];
-        memset(keep, 0, sizeof(keep));
-        for (i = 0; i < first; i++)
-            if (vm->gtypes[i] == FS_STR && vm->globals[i].s < 0 && vm->globals[i].s != EMPTY_STR &&
-                -1 - vm->globals[i].s < FS_STR_SLOTS)
-                keep[-1 - vm->globals[i].s] = 1;
-        for (i = 0; i < FS_STR_SLOTS; i++)
-            if (!keep[i])
-                memset(&vm->strs[i], 0, sizeof(vm->strs[i]));
-    }
-#endif
     vm->started = 0;
     vm->in_check = 0;
     vm->n_keep = 0;
@@ -933,6 +924,9 @@ static void reset_vm(fs_vm *vm, int keep_params)
     memset(vm->timers, 0, sizeof(vm->timers));
 #if FS_HAS_RECORD
     memset(vm->obs_dirty, 0, sizeof(vm->obs_dirty));
+#endif
+#if FS_HAS_STR
+    collect(vm, NULL, 0, NULL);         /* only the parameters' strings stay */
 #endif
 }
 
@@ -1141,7 +1135,10 @@ static int str_valid(const fs_vm *vm, int32_t ref)
     if (ref >= 0)
         return ref < vm->n_strings;
 #if FS_HAS_STR
-    return -1 - ref < FS_STR_SLOTS && vm->strs[-1 - ref].used;
+    {
+        uint32_t w = (uint32_t)(-1 - ref);
+        return w < vm->str_top && w + STR_WORDS(vm->strmem[w] & 0xFFFFu) <= vm->str_top;
+    }
 #else
     return 0;
 #endif
@@ -1160,8 +1157,8 @@ const char *fs_str(const fs_vm *vm, fs_value v, uint16_t *len_out)
         return fs_string(vm, v.as.s, len_out);
 #if FS_HAS_STR
     if (len_out)
-        *len_out = vm->strs[-1 - v.as.s].len;
-    return vm->strs[-1 - v.as.s].data;
+        *len_out = (uint16_t)(vm->strmem[-1 - v.as.s] & 0xFFFFu);
+    return (const char *)&vm->strmem[-1 - v.as.s + 1];
 #else
     return NULL;                          /* str_valid() already refused it */
 #endif
@@ -1171,69 +1168,140 @@ int fs_strings_in_use(const fs_vm *vm)
 {
     int n = 0;
 #if FS_HAS_STR
-    int i;
-    for (i = 0; vm && i < FS_STR_SLOTS; i++)
-        n += vm->strs[i].used;
+    uint32_t w;
+    for (w = 0; vm && w < vm->str_top; w += STR_WORDS(vm->strmem[w] & 0xFFFFu))
+        n++;
 #else
     (void)vm;
 #endif
     return n;
 }
 
+long fs_str_bytes_used(const fs_vm *vm)
+{
+#if FS_HAS_STR
+    return vm ? 4L * (long)vm->str_top : 0;
+#else
+    (void)vm;
+    return 0;
+#endif
+}
+
 #if FS_HAS_STR
 
-static void mark(fs_vm *vm, uint8_t type, fs_cell c)
+/* The collector (SPEC 7.1).  Every string in use is marked from the roots (globals,
+ * kept parameter values, the stack, the queue, and the caller's pins: values it holds
+ * in C locals, which are on the stack too), then the strings slide down in order and
+ * every reference is rewritten.  Afterwards str_top is exactly the memory the strings
+ * in use take, so running out does not depend on when collections happen. */
+#define STR_MARK_NONE 0xFFFFu
+
+static void str_root(fs_vm *vm, uint8_t type, int32_t *s, int forward)
 {
-    if (type == FS_STR && c.s < 0 && c.s != EMPTY_STR && -1 - c.s < FS_STR_SLOTS)
-        vm->strs[-1 - c.s].mark = 1;
+    uint32_t w;
+    if (type != FS_STR || *s >= 0 || *s == EMPTY_STR)
+        return;
+    w = (uint32_t)(-1 - *s);
+    if (w >= vm->str_top)
+        return;
+    if (forward)
+        *s = -1 - (int32_t)(vm->strmem[w] >> 16);
+    else
+        vm->strmem[w] &= 0xFFFFu;           /* forwarding address 0: in use */
 }
 
-/* Mark and sweep: a slot stays in use while a global, the stack or the queue refers to it. */
-static void collect(fs_vm *vm)
+static void str_roots(fs_vm *vm, fs_value *pins, int npins, int forward)
 {
     int i, j, top = vm->sp < FS_STACK_SIZE ? vm->sp : FS_STACK_SIZE;
-    for (i = 0; i < FS_STR_SLOTS; i++)
-        vm->strs[i].mark = 0;
     for (i = 0; i < vm->n_globals; i++)
-        mark(vm, vm->gtypes[i], vm->globals[i]);
-    for (i = 0; i < vm->n_keep; i++)            /* a parameter change: the other values */
-        mark(vm, vm->keep_t[i], vm->keep[i]);
+        str_root(vm, vm->gtypes[i], &vm->globals[i].s, forward);
+    for (i = 0; i < vm->n_keep; i++)            /* a parameter change: the old values */
+        str_root(vm, vm->keep_t[i], &vm->keep[i].s, forward);
     for (i = 0; i < top; i++)
-        mark(vm, vm->stypes[i], vm->stack[i]);
+        str_root(vm, vm->stypes[i], &vm->stack[i].s, forward);
     for (i = 0; i < vm->q_count; i++) {
-        const fs_qentry *e = &vm->queue[(vm->q_head + i) % FS_QUEUE_SIZE];
+        fs_qentry *e = &vm->queue[(vm->q_head + i) % FS_QUEUE_SIZE];
         for (j = 0; j < FS_MAX_EVENT_ARGS; j++)
-            mark(vm, e->types[j], e->args[j]);
+            str_root(vm, e->types[j], &e->args[j].s, forward);
     }
-    for (i = 0; i < FS_STR_SLOTS; i++)
-        if (!vm->strs[i].mark)
-            vm->strs[i].used = 0;
+    for (i = 0; i < npins; i++)
+        str_root(vm, pins[i].type, &pins[i].as.s, forward);
 }
 
-/* A new string of n bytes copied from p (may be NULL: filled by the caller).
- * Returns 0 and the value, or the fault code (12 too long, 11 no slot). */
-static int alloc_str(fs_vm *vm, const char *p, size_t n, fs_value *out)
+/* *src (may be NULL) is text the caller is about to copy; if it lies in string memory
+ * it is kept and moved along. */
+static void collect(fs_vm *vm, fs_value *pins, int npins, const char **src)
 {
-    int i, attempt;
-    if (n > FS_STR_LEN)
-        return FS_FAULT_STR_LONG;
-    for (attempt = 0; attempt < 2; attempt++) {
-        for (i = 0; i < FS_STR_SLOTS; i++) {
-            if (!vm->strs[i].used) {
-                fs_strslot *sl = &vm->strs[i];
-                sl->used = 1;
-                sl->len = (uint16_t)n;
-                if (p && n)
-                    memcpy(sl->data, p, n);
-                sl->data[n] = 0;
-                *out = v_str(-1 - i);
-                return 0;
+    uint32_t w, size, to = 0, top = vm->str_top, src_w = top, src_off = 0;
+    const char *base = (const char *)vm->strmem;
+    for (w = 0; w < top; w += STR_WORDS(vm->strmem[w] & 0xFFFFu))
+        vm->strmem[w] |= STR_MARK_NONE << 16;
+    str_roots(vm, pins, npins, 0);
+    if (src && *src >= base && *src < base + 4u * top) {
+        uint32_t at = (uint32_t)(*src - base) / 4u;
+        for (w = 0; w < top; w += size) {
+            size = STR_WORDS(vm->strmem[w] & 0xFFFFu);
+            if (at < w + size) {
+                src_w = w;
+                src_off = (uint32_t)(*src - base) - 4u * w;
+                vm->strmem[w] &= 0xFFFFu;
+                break;
             }
         }
-        if (attempt == 0)
-            collect(vm);
     }
-    return FS_FAULT_NO_STRINGS;
+    for (w = 0; w < top; w += size) {           /* where each string goes */
+        size = STR_WORDS(vm->strmem[w] & 0xFFFFu);
+        if ((vm->strmem[w] >> 16) != STR_MARK_NONE) {
+            vm->strmem[w] = (vm->strmem[w] & 0xFFFFu) | (to << 16);
+            to += size;
+        }
+    }
+    str_roots(vm, pins, npins, 1);
+    if (src_w < top)
+        *src = base + 4u * (vm->strmem[src_w] >> 16) + src_off;
+    to = 0;
+    for (w = 0; w < top; w += size) {           /* slide down, in order */
+        uint32_t h = vm->strmem[w];
+        size = STR_WORDS(h & 0xFFFFu);
+        if ((h >> 16) != STR_MARK_NONE) {
+            if (to != w)
+                memmove(&vm->strmem[to], &vm->strmem[w], 4u * size);
+            vm->strmem[to] = h & 0xFFFFu;
+            to += size;
+        }
+    }
+    vm->str_top = to;
+}
+
+/* A new string of n bytes copied from p (may be NULL: filled by the caller, through
+ * str_data).  pins are values the caller holds and uses afterwards: they are updated
+ * if strings move.  Returns 0 and the value, or the fault code (12 too long, 11 full). */
+static int alloc_str(fs_vm *vm, const char *p, size_t n, fs_value *out, fs_value *pins, int npins)
+{
+    uint32_t need, w;
+    char *data;
+    if (n > 0xFFFFu || STR_WORDS(n) > FS_STR_WORDS)
+        return FS_FAULT_STR_LONG;
+    need = STR_WORDS(n);
+    if (vm->str_top + need > FS_STR_WORDS) {
+        collect(vm, pins, npins, &p);
+        if (vm->str_top + need > FS_STR_WORDS)
+            return FS_FAULT_NO_STRINGS;
+    }
+    w = vm->str_top;
+    vm->str_top += need;
+    vm->strmem[w] = (uint32_t)n;
+    data = (char *)&vm->strmem[w + 1];
+    if (p && n)
+        memmove(data, p, n);
+    data[n] = 0;
+    *out = v_str(-1 - (int32_t)w);
+    return 0;
+}
+
+static char *str_data(fs_vm *vm, fs_value s)
+{
+    return (char *)&vm->strmem[-1 - s.as.s + 1];
 }
 #endif /* FS_HAS_STR */
 
@@ -1248,7 +1316,7 @@ static int host_value(fs_vm *vm, fs_value v, int t, fs_value *out)
 #endif
 #if FS_HAS_STR
     if (t == FS_STR && v.type == FS_CSTR)
-        return alloc_str(vm, v.as.c, strlen(v.as.c), out);
+        return alloc_str(vm, v.as.c, strlen(v.as.c), out, NULL, 0);
 #endif
     if (t == FS_BOOL && v.type == FS_INT) {       /* non-zero: true */
         *out = fs_bool(v.as.i != 0);
@@ -1484,7 +1552,7 @@ int fs_snapshot(const fs_vm *vm, uint8_t *buf, size_t size)
 }
 
 #if FS_HAS_STR
-static int alloc_str(fs_vm *vm, const char *p, size_t n, fs_value *out);
+static int alloc_str(fs_vm *vm, const char *p, size_t n, fs_value *out, fs_value *pins, int npins);
 #endif
 
 int fs_restore(fs_vm *vm, const uint8_t *d, size_t len)
@@ -1566,12 +1634,13 @@ int fs_restore(fs_vm *vm, const uint8_t *d, size_t len)
                     off += 2;
                     if (len - off < n)
                         return FS_ERR_TRUNCATED;
-                    if (!pass && (n > FS_STR_LEN || ++nstr > (FS_HAS_STR ? FS_STR_SLOTS : 0)))
+                    nstr += STR_WORDS(n);
+                    if (!pass && (!FS_HAS_STR || nstr > FS_STR_WORDS))
                         return FS_ERR_MEM;
 #if FS_HAS_STR
                     if (pass) {
                         fs_value v;
-                        if (alloc_str(vm, (const char *)d + off, n, &v) != 0)
+                        if (alloc_str(vm, (const char *)d + off, n, &v, NULL, 0) != 0)
                             return FS_ERR_MEM;
                         gset(vm, (int)i, v);
                     }
@@ -2622,14 +2691,16 @@ static int binop(fs_vm *vm, uint8_t op, fs_value a, fs_value b, fs_value *r)
 #if FS_HAS_STR
         if (op == OP_CONCAT) {
             int err;
-            fs_value s;
-            if (la + lb > FS_STR_LEN)
-                return FS_FAULT_STR_LONG;
-            if ((err = alloc_str(vm, NULL, (size_t)(la + lb), &s)) != 0)
+            fs_value s, pin[2];
+            pin[0] = a;
+            pin[1] = b;
+            if ((err = alloc_str(vm, NULL, (size_t)(la + lb), &s, pin, 2)) != 0)
                 return err;
-            /* pa/pb stay valid: a and b are on the stack, slots never move */
-            memcpy(vm->strs[-1 - s.as.s].data, pa, (size_t)la);
-            memcpy(vm->strs[-1 - s.as.s].data + la, pb, (size_t)lb);
+            /* a and b are still on the stack; the collector may have moved them */
+            pa = sbytes(vm, pin[0], &la);
+            pb = sbytes(vm, pin[1], &lb);
+            memcpy(str_data(vm, s), pa, (size_t)la);
+            memcpy(str_data(vm, s) + la, pb, (size_t)lb);
             *r = s;
             return 0;
         }
@@ -2706,7 +2777,7 @@ static uint32_t builtin_types(unsigned id, int *argc, uint32_t *mask)
 #if FS_HAS_STR
 static int new_text(fs_vm *vm, const char *p, int n, fs_value *r)
 {
-    return alloc_str(vm, p, (size_t)n, r);
+    return alloc_str(vm, p, (size_t)n, r, NULL, 0);
 }
 #endif
 
@@ -2801,6 +2872,7 @@ static int builtin(fs_vm *vm, unsigned id, const fs_value *a, fs_value *r)
     case 22: {
         int32_t start = a[1].as.i, count = a[2].as.i, end;
         const char *p = sbytes(vm, a[0], &n);
+        fs_value pin = a[0];
         int err;
         if (start < 0)
             start = 0;
@@ -2809,9 +2881,10 @@ static int builtin(fs_vm *vm, unsigned id, const fs_value *a, fs_value *r)
         if (count < 0)
             count = 0;
         end = count < n - start ? start + count : n;
-        if ((err = alloc_str(vm, NULL, (size_t)(end - start), r)) != 0)
+        if ((err = alloc_str(vm, NULL, (size_t)(end - start), r, &pin, 1)) != 0)
             return err;
-        memcpy(vm->strs[-1 - r->as.s].data, p + start, (size_t)(end - start));
+        p = sbytes(vm, pin, &n);            /* it may have moved */
+        memcpy(str_data(vm, *r), p + start, (size_t)(end - start));
         return 0;
     }
 #endif
@@ -3145,31 +3218,35 @@ next:
         vm->cur_extern = -1;
         if (ret == FS_NONE_TYPE) {
             r = fs_int(0);
-        } else if ((err = host_value(vm, v, ret, &r)) != 0) {
+        } else {
+            err = host_value(vm, v, ret, &r);
+            args = arg_view(vm, xargc, tmp);     /* strings may have moved */
+            if (err) {
+#if FS_HAS_RECORD
+                if (vm->on_record) {
+                    rec_frame f;
+                    memset(&f, 0, sizeof(f));
+                    f.tag = TAG_XFAULT;
+                    f.ext = (int)arg;
+                    f.code = err;
+                    f.value = v;
+                    rec_emit(vm, &f);
+                }
+#endif
+                OBS(vm, call, (vm, (int)arg, args, xargc, v, err));
+                FAULT(err);
+            }
 #if FS_HAS_RECORD
             if (vm->on_record) {
                 rec_frame f;
                 memset(&f, 0, sizeof(f));
-                f.tag = TAG_XFAULT;
+                f.tag = TAG_RESULT;
                 f.ext = (int)arg;
-                f.code = err;
-                f.value = v;
+                f.value = r;
                 rec_emit(vm, &f);
             }
 #endif
-            OBS(vm, call, (vm, (int)arg, args, xargc, v, err));
-            FAULT(err);
         }
-#if FS_HAS_RECORD
-        else if (vm->on_record) {
-            rec_frame f;
-            memset(&f, 0, sizeof(f));
-            f.tag = TAG_RESULT;
-            f.ext = (int)arg;
-            f.value = r;
-            rec_emit(vm, &f);
-        }
-#endif
         OBS(vm, call, (vm, (int)arg, args, xargc, r, 0));
         vm->sp -= xargc;
         PUSH(r);

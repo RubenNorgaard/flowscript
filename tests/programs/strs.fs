@@ -1,4 +1,4 @@
-# strings: concatenation, slots and their collection, conversions, too long, out of slots
+# strings: concatenation, string memory and its collection, conversions, too long, out of memory
 flow strs version 1
 
 extern say(str s)
@@ -45,7 +45,8 @@ state main:
       n = n - 1
     say(a + b + c)
 
-  # more live strings than the 16 slots: fault 11 (they are freed once the handler ends)
+  # many live strings: fault 11 where they fill the string memory (fsrun-tinystr); they
+  # are freed once the handler ends
   on hoard(n):
     str s1 = str(n + 1)
     str s2 = str(n + 2)

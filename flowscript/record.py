@@ -172,7 +172,7 @@ def snapshot(vm):
             out += struct.pack("<q", g.ms)
         elif not g.b:
             out.append(STR_EMPTY)
-        elif g.slot is None:                         # a string of the image: by index
+        elif not g.rt:                               # a string of the image: by index
             out.append(STR_IMAGE)
             out += struct.pack("<H", vm.string_table().index(g.b.decode("utf-8", "surrogateescape")))
         else:                                        # made at run time: its bytes
@@ -240,6 +240,8 @@ def restore(vm, data):
         timers.append([bool(flags & 1), bool(flags & 2), period, remaining, None if owner < 0 else owner])
     if r.pos != len(data):
         raise ValueError("trailing bytes after the snapshot")
+    if sum(V.str_cost(len(g)) for g in gl if isinstance(g, bytes)) > vm.str_bytes:
+        raise ValueError("the snapshot's strings do not fit in the string memory (FS_STR_BYTES)")
     vm._reset(keep_params=False)              # the snapshot has the parameters' values too
     for i, g in enumerate(gl):
         if isinstance(g, bytes):

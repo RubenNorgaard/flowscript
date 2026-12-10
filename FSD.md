@@ -158,13 +158,15 @@ and anything without one is left alone:
 | `#FC WORDS...` | host | a request |
 | `#FR = ...` | device | a data line of the answer |
 | `#FR ok [WORDS]` / `#FR err CODE MESSAGE` | device | the end of the answer |
-| `#FN KIND WORDS...` | device | a notice: `log LEVEL "TEXT"`, `fault CODE PC STATE`, `start HOW`, `sleep MS` |
+| `#FN KIND WORDS...` | device | a notice: `log LEVEL "TEXT"`, `fault CODE PC STATE`, `start HOW`, `sleep MS`, `frame-dropped BYTES` (an observation frame too big for the device's buffer), `observe-off nomem BYTES` (after a reboot, no heap for the frame buffer) |
 | `#FS:...` | device | an observation frame (SPEC 10.4/10.5), while observed |
 
 Requests: `hello` (`ok fsdev 1 BOARD loaded|empty NAME`), `status` (`run`, `board`,
-`image HASH NAME SLOT`, `state`, `param NAME VALUE`, `global I VALUE`, `fault ...`, `stat ...`),
+`limit str_bytes N` (the VM's string memory), `image HASH NAME SLOT`, `state`,
+`param NAME VALUE`, `global I VALUE` (a value ends in `...` if the device had no heap to show it whole), `fault ...`, `stat ...`),
 `params NAME VALUE ...` (atomic, as on fsd; kept in the device's store), `start`, `stop`,
-`reset`, `post EVENT ARGS`, `observe on|off` (kept across reboots; a keyframe first), and deploy:
+`reset`, `post EVENT ARGS`, `observe on|off` (kept across reboots; a keyframe first; the
+frame buffer is taken from the heap while observing, `err mem` if there is no room), and deploy:
 
 ```
 #FC deploy-begin SIZE            -> #FR ok SLOT CHUNK       (A or B: the slot that isn't running)

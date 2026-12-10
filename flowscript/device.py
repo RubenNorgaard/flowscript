@@ -101,6 +101,12 @@ def split_net(address):
 Notice = namedtuple("Notice", "kind words")
 
 
+def _status_value(text):
+    """A value in a status answer; None if the device had to cut it: no whole value ends in
+    "..." (a quoted string ends in a quote)."""
+    return None if text.endswith("...") else parse_value(text)
+
+
 class DeviceError(Exception):
     """The device refused a request: code (arg, image, unbound, hash, flash, range, rule, ...)."""
 
@@ -295,9 +301,12 @@ class Device:
         return name, token
 
     def status(self):
-        """{"run", "board", "image", "program", "slot", "state", "params", "globals", "faults", "stats"}"""
+        """{"run", "board", "image", "program", "slot", "state", "params", "globals", "faults", "stats",
+        "limits"}  (limits: the VM's, e.g. {"str_bytes": 8192}; empty from older firmware).
+        A value the device had to cut (no heap for it: it ends in "...") is None."""
         self.request("status")
-        st = {"params": {}, "globals": [], "faults": [], "stats": {}, "state": None, "image": None}
+        st = {"params": {}, "globals": [], "faults": [], "stats": {}, "state": None, "image": None,
+              "limits": {}}
         for d in self.data:
             key, _, rest = d.partition(" ")
             if key in ("run", "board"):
@@ -308,9 +317,12 @@ class Device:
                 st["state"] = None if rest == "-" else rest
             elif key == "param":
                 k, _, v = rest.partition(" ")
-                st["params"][k] = parse_value(v)
+                st["params"][k] = _status_value(v)
             elif key == "global":
-                st["globals"].append(parse_value(rest.partition(" ")[2]))
+                st["globals"].append(_status_value(rest.partition(" ")[2]))
+            elif key == "limit":
+                k, _, v = rest.partition(" ")
+                st["limits"][k] = int(v)
             elif key == "fault":
                 c, pc, s = rest.split(" ")
                 st["faults"].append((int(c), int(pc), s))
@@ -323,8 +335,9 @@ class Device:
         """Send a program (source, a compiled ``Program`` or image bytes) to the device.  It is
         written to the slot that isn't running and replaces the running program only if it
         loads and the board binds every extern (DeviceError otherwise: the old one keeps
-        running).  ``board`` / ``host``: check it against that profile first (FlowError).
-        Returns the image hash."""
+        running).  ``board`` / ``host``: check it against that profile first (FlowError), and
+        compare the device's limits with the profile's: a difference (older firmware) is added
+        to ``self.warnings``.  Returns the image hash."""
         from .api import compile as _compile
         if board is not None and host is None:
             from .boards import profile
@@ -339,6 +352,13 @@ class Device:
             if problems:
                 raise FlowError("the program doesn't fit %s:\n  %s" % (
                     host.name or "the board", "\n  ".join(str(p) for p in problems)))
+            self.warnings = []
+            have = self.status()["limits"]
+            for k, want in sorted(host.limits.items()):
+                if have.get(k) != want:
+                    self.warnings.append("the device's %s is %s, the profile's %d: tests on the desktop "
+                                         "(flowscript run --board) may not match it; update its firmware"
+                                         % (k, have.get(k, "unknown (older firmware)"), want))
         ok = self.request("deploy-begin %d" % len(image), timeout=60)
         chunk = int(ok[2]) if len(ok) > 2 else 512
         for off in range(0, len(image), chunk):
@@ -445,6 +465,8 @@ def device_main(argv):
                            progress=lambda done, total: print("\r%d / %d bytes" % (done, total), end="",
                                                               file=sys.stderr, flush=True))
             print("", file=sys.stderr)
+            for w in getattr(dev, "warnings", []):
+                print("warning: " + w, file=sys.stderr)
             print("image %s running" % h)
         elif cmd == "hello":
             print(dev.hello())

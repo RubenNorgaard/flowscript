@@ -1,0 +1,27 @@
+call stamp() -> 1970-01-01T00:00:00.000Z
+call note("pos 2non-pos",1.5,1970-01-01T00:00:00.000Z,7)
+call ratio(2,3.0) -> 0.0
+call label(5) -> ""
+call stamp() -> 1970-01-01T00:00:00.000Z
+call note("",0.0,1970-01-01T00:00:00.010Z,0)
+state main
+call note("abc",3.5,2026-01-01T00:00:00.000Z,3)
+emit echo("abc!",3.0)
+call stamp() -> 2026-11-01T00:00:00.000Z
+call note("abc!",3.0,2026-11-01T00:00:00.000Z,0)
+call note("",-1.0,1970-01-01T00:00:00.000Z,-1)
+emit echo("!",-1.0)
+call stamp() -> 2026-11-01T00:00:00.000Z
+call note("!",-1.0,2026-11-01T00:00:00.000Z,0)
+call stamp() -> 2026-11-01T00:00:00.000Z
+call note("x",1.0,2026-11-01T00:00:00.000Z,0)
+call label(1) -> "a string longer than sixty-four bytes is refused by the vm with fault 12!!"
+call stamp() -> 2026-11-01T00:00:00.000Z
+call note("a string longer than sixty-four bytes is refused by the vm with fault 12!!",0.0,2026-11-01T00:00:00.000Z,1)
+call label(2) -> "back to short"
+call stamp() -> 2026-11-01T00:00:00.000Z
+call note("back to short",0.0,2026-11-01T00:00:00.000Z,2)
+global[0] = 1.5
+global[1] = ""
+global[0] = 1.5
+global[1] = ""

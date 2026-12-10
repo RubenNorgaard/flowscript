@@ -55,11 +55,25 @@ menu "FlowScript"
         int "Most parameters a script may declare"
         default 16
 
+    config FLOWSCRIPT_STR_BYTES
+        int "Memory for the strings a script makes at run time"
+        default 8192
+        range 64 262140
+        help
+            Strings made while the program runs (joined with +, str(), substr(), extern
+            results, event arguments) share this memory, any length and any number of
+            them (SPEC 7.1).  A string of n bytes takes 4 + (n + 1 rounded up to 4).
+            The board profile (flowscript/boards/esp32_devkit.fsh, @limits str_bytes)
+            says the same, so 'flowscript run --board' faults where the board would:
+            change both together.
+
     config FLOWSCRIPT_RTC_SNAPSHOT_BYTES
         int "RTC memory for the deep-sleep snapshot"
+        default 8192 if IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32S3
         default 4096
         help
             The program's snapshot is kept here across deep_sleep.  If it doesn't fit,
             the program boots fresh after waking (a '#FN sleep-nosnapshot' line says so).
+            Its strings count: up to FLOWSCRIPT_STR_BYTES of them.
 
 endmenu

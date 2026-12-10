@@ -79,6 +79,15 @@ old program and says why. Parameters are kept in NVS and survive both reboots an
 deploys (where the new program still has them). `deep_sleep` keeps the program's snapshot
 (state, variables, timers) in RTC memory.
 
+**Strings.** A script's strings share 8 KB of string memory on these boards
+(`CONFIG_FLOWSCRIPT_STR_BYTES`): a URL, a JSON field or a long log line is one string, of
+any length, as long as the strings in use fit together. `flowscript run app.fs scenario
+--board xiao-esp32c6` runs a script on the desktop with the same memory, so it faults
+where the board would (11: out of string memory, 12: a string bigger than all of it).
+If you change the Kconfig value, change `@limits str_bytes` in
+`flowscript/boards/esp32_devkit.fsh` too. `deploy` warns if the board's firmware has
+another value.
+
 No board at hand? `make -C c fsdev-sim` builds the same runtime for the desktop:
 `flowscript device --sim DIR ...` drives it the same way. The protocol is in FSD.md (fsdev).
 

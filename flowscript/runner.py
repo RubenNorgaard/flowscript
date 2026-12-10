@@ -75,9 +75,10 @@ def show_args(args):
     return ",".join(V.show(a) for a in args)
 
 
-def run_scenario(prog, scenario_text, out, record=None, observe=None):
+def run_scenario(prog, scenario_text, out, record=None, observe=None, str_bytes=None):
     """Run a scenario, writing the trace with out(line).  record: a sink for the recording,
-    observe: one for the observation stream (SPEC 10.5)."""
+    observe: one for the observation stream (SPEC 10.5).  str_bytes: the string memory
+    (FS_STR_BYTES; None: the default)."""
     stubs = {}
     clock = [0]
 
@@ -89,7 +90,7 @@ def run_scenario(prog, scenario_text, out, record=None, observe=None):
             r = stubs.get(name, V.zero(ret))
             out("call %s(%s) -> %s" % (name, show_args(args), V.show(r)))
             if name in stubs and isinstance(r, V.Str):
-                return r.b              # a host string: the VM copies it into a slot
+                return r.b              # a host string: the VM copies it into string memory
             return r
         return stub
 
@@ -117,7 +118,7 @@ def run_scenario(prog, scenario_text, out, record=None, observe=None):
 
     vm = VM(prog, externs, on_emit=on_emit, on_fault=on_fault, on_log=on_log,
             on_timer=on_timer if host_timers else None, clock=lambda vm: clock[0], record=record,
-            observe=observe)
+            observe=observe, str_bytes=str_bytes)
     snap = [None]
     last_state = [None]
 

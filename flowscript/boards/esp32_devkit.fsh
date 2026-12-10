@@ -2,6 +2,9 @@
 # repository): ESP32-C6-DevKitC-1, ESP32-C3-DevKitM-1, ESP32-S3-DevKitC-1, the Seeed Studio
 # XIAO ESP32C6 / C3 / S3, and the desktop simulator (c/fsdev-sim).  Check a script before flashing it:
 #   flowscript check app.fs --host esp32_devkit.fsh     (or: flowscript device deploy --board ...)
+# Run it on the desktop with the board's limits: flowscript run app.fs scenario --board xiao-esp32c6
+# Strings made at run time share 8 KB (FS_STR_BYTES, CONFIG_FLOWSCRIPT_STR_BYTES).
+# @limits str_bytes=8192
 flow esp32_devkit
 
 # Set the board's RGB LED; each colour 0..255 (0, 0, 0 is off).  @action

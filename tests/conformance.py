@@ -32,6 +32,8 @@ import tempfile
 # reduced runner -> feature flags (bytecode.FLAG_*) it leaves out
 VARIANTS = {"fsrun-nofloat": 2, "fsrun-notime-nostr": 4 | 8, "fsrun-notext": 16,
             "fsrun-min": 2 | 4 | 8 | 16}
+# runners built with another string memory (FS_STR_BYTES) -> the same for the Python runner
+STR_VARIANTS = {"fsrun-tinystr": 256}
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CDIR = os.path.join(ROOT, "c")
@@ -117,7 +119,8 @@ def main():
     if not args.no_asan:
         runners.append(os.path.join(CDIR, "fsrun-asan"))
     variants = [] if args.no_asan else list(VARIANTS)
-    build([os.path.basename(r) for r in runners] + variants)
+    str_variants = [] if args.no_asan else list(STR_VARIANTS)
+    build([os.path.basename(r) for r in runners] + variants + str_variants)
 
     passed, failed = [], []
     with tempfile.TemporaryDirectory() as tmp:
@@ -171,6 +174,18 @@ def main():
                         pout.splitlines(True), cout.splitlines(True), "python", var, n=2))
                     if cerr:
                         print(cerr)
+            for var in str_variants:
+                n = STR_VARIANTS[var]
+                trc, tout, _ = run([sys.executable, "-m", "flowscript", "run", fsb] + extra +
+                                   ["--str-bytes", str(n)])
+                crc, cout, cerr = run([os.path.join(CDIR, var), fsb] + extra)
+                if cout != tout or (trc == 0) != (crc == 0):
+                    ok = False
+                    print("FAIL %s [%s] (python --str-bytes %d rc=%d, c rc=%d)" % (name, var, n, trc, crc))
+                    sys.stdout.writelines(difflib.unified_diff(
+                        tout.splitlines(True), cout.splitlines(True), "python", var, n=2))
+                    if cerr:
+                        print(cerr)
             if prc != 0:
                 print("note %s: python runner exited with %d: %s" % (name, prc, perr.strip().splitlines()[-1:]))
             if ok:
@@ -182,7 +197,7 @@ def main():
 
     print("conformance: %d passed, %d failed (%d programs, runners: %s)"
           % (len(passed), len(failed), len(passed) + len(failed),
-             ", ".join([os.path.basename(r) for r in runners] + variants)))
+             ", ".join([os.path.basename(r) for r in runners] + variants + str_variants)))
     return 1 if failed else 0
 
 

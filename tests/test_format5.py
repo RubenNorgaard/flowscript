@@ -3,7 +3,9 @@
 tests/format5/*.fsb were compiled by flowscript 0.9.2, and *.trace is what 0.9.2's runner
 printed for them with the scenario next to them.  The Python VM and the C VM of this
 version must print the same trace: format 5 has no bool, so comparisons and logic give
-int 0/1 there, as before.
+int 0/1 there, as before.  A *.trace7 is what to expect instead where SPEC v7 changed the
+result: strings share one string memory, so text longer than 64 bytes or more than 16
+strings no longer fault.
 """
 
 import glob
@@ -22,7 +24,8 @@ def cases():
         base = fsb[:-4]
         scen = base + ".scenario"
         extra = [scen] if os.path.exists(scen) and os.path.getsize(scen) else []
-        with open(base + ".trace") as f:
+        trace = base + ".trace7" if os.path.exists(base + ".trace7") else base + ".trace"
+        with open(trace) as f:
             yield os.path.basename(base), fsb, extra, f.read()
 
 

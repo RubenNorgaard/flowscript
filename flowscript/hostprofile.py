@@ -38,7 +38,9 @@ from . import values as V
 __all__ = ["HostProfile", "Problem", "KINDS"]
 
 KINDS = ("read", "action", "pure", "store")
+LIMITS = {"str_bytes": V.STR_BYTES}     # the VM limits a profile may set (@limits), and their defaults
 _TAG = re.compile(r"(?<![\w@])@(\w+)\b")
+_LIMITS = re.compile(r"(?<![\w@])@limits\b([^\n]*)")
 
 Extern = namedtuple("Extern", "name params returns kind doc line")     # params: [(type, name)]
 Event = namedtuple("Event", "name params doc line")
@@ -79,6 +81,17 @@ class HostProfile:
             raise FlowError("host profile: %s" % e) from None
         self.name = ast.get("name")
         self.doc = ast.get("note")
+        # "@limits str_bytes=8192" in the file's note: the host's VM limits (SPEC 7.1)
+        self.limits = dict(LIMITS)
+        for m in _LIMITS.finditer(self.doc or ""):
+            for word in m.group(1).split():
+                k, eq, v = word.partition("=")
+                if k not in LIMITS or not eq or not v.isdigit():
+                    raise FlowError("host profile: @limits: expected NAME=NUMBER with NAME one of %s, not %r"
+                                    % (", ".join(sorted(LIMITS)), word))
+                self.limits[k] = int(v)
+        if self.doc:
+            self.doc = _LIMITS.sub("", self.doc).strip() or None
         self.externs = {}
         self.events = {}
         for it in ast["items"]:

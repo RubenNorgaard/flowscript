@@ -17,7 +17,7 @@ FLAG_DEBUG = 1
 # FS_NO_TIME, FS_NO_STR) refuses images that set its flag.
 FLAG_FLOAT = 2       # float values
 FLAG_TIME = 4        # time values
-FLAG_STR = 8         # strings made at run time (string slots); literals need no flag
+FLAG_STR = 8         # strings made at run time (string memory); literals need no flag
 FLAG_TEXT = 16       # text conversion of floats/times: str(float), str(time), float(s), time(s)
 FEATURES = [(FLAG_FLOAT, "float", "FS_NO_FLOAT"), (FLAG_TIME, "time", "FS_NO_TIME"),
             (FLAG_STR, "run-time strings", "FS_NO_STR"),

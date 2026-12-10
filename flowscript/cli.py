@@ -15,9 +15,12 @@
   fmt      FILE.fs [-w]                 print (or rewrite) in canonical format
   ast      FILE.fs                      print the visual model (AST JSON)
   run      FILE.fs|FILE.fsb [SCENARIO] [--param NAME=VALUE ...] [--record OUT.rec]
-           [--observe OUT.obs]          run with stubbed externs, print trace (and record it,
+           [--observe OUT.obs] [--board B | --host H.fsh | --str-bytes N]
+                                        run with stubbed externs, print trace (and record it,
                                         or write the observation stream: monitor mode);
-                                        --param sets a parameter before the start
+                                        --param sets a parameter before the start;
+                                        --board / --host / --str-bytes: the device's string
+                                        memory (faults 11 and 12 where it would have them)
   replay   FILE.fs|FILE.fsb REC|- [--svg OUT.svg] [--image DEVICE.fsb]
                                         replay a recording (- : stream it from stdin, e.g. a
                                         serial port; binary, or text with #FS: lines; a
@@ -54,6 +57,18 @@ from .parser import parse
 from .printer import to_source
 from .compiler import compile_source, compile_ast
 from .bytecode import Program, disassemble_text
+from .values import STR_BYTES as STR_BYTES_DEFAULT
+
+
+def run_str_bytes(args):
+    """The string memory for flowscript run: --str-bytes, else the board's / host profile's."""
+    if args.str_bytes is not None:
+        return args.str_bytes
+    if args.board or args.host:
+        from .hostprofile import HostProfile
+        from .boards import profile
+        return (profile(args.board) if args.board else HostProfile.load(args.host)).limits["str_bytes"]
+    return None
 
 
 def load_program(path):
@@ -138,6 +153,10 @@ def main(argv=None):
                    help="set a parameter before the start (repeatable)")
     p.add_argument("--record", help="write the recording (inputs) to this file")
     p.add_argument("--observe", help="write the observation stream (monitor mode, SPEC 10.5) to this file")
+    p.add_argument("--str-bytes", type=int, metavar="N",
+                   help="string memory of the VM, as the device's FS_STR_BYTES (default %d)" % STR_BYTES_DEFAULT)
+    p.add_argument("--board", help="run with this board's limits (flowscript device boards)")
+    p.add_argument("--host", help="run with the limits of this host profile (.fsh)")
     p = sub.add_parser("replay")
     p.add_argument("file")
     p.add_argument("recording")
@@ -240,7 +259,7 @@ def main(argv=None):
             if args.observe:
                 obs = open(args.observe, "wb")
                 osink = obs.write
-            run_scenario(prog, text, print, record=sink, observe=osink)
+            run_scenario(prog, text, print, record=sink, observe=osink, str_bytes=run_str_bytes(args))
             if args.record:
                 rec.close()
             if args.observe:

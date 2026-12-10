@@ -167,6 +167,61 @@ class Sim(_SimBoard):
             mon.feed(decode_frame_line(f[4:].encode()))
         self.assertEqual((mon.state, mon["presses"]), ("blinking", 1))
 
+    def test_observe_on_and_off_again(self):
+        # the frame buffer is taken from the heap at "observe on" and given back at "off"
+        self.dev.deploy(BLINK, board="sim")
+        frames = []
+        self.dev.on_frame = frames.append
+        for _ in range(3):
+            self.dev.observe(True)
+            self.dev.request("hello")
+            n = len(frames)
+            self.assertGreater(n, 0)            # the keyframe
+            self.dev.observe(False)
+            self.dev.send("sim button 1")
+            self.dev.request("hello")
+            self.assertEqual(len(frames), n)    # nothing while not observing
+            frames.clear()
+        self.reboot()                           # off is kept across a reboot too
+        self.dev.on_frame = frames.append
+        self.dev.send("sim button 1")
+        self.dev.request("hello")
+        self.assertEqual(frames, [])
+
+    def test_long_strings(self):
+        # the board's string memory (8 KB): long text and many strings; a keyframe carries it
+        src = """flow longtext
+param str word = "w"
+event button(bool pressed)
+str text = ""
+initial state main:
+    on button(pressed):
+        int n = 300
+        while n > 0:
+            text = text + word
+            n = n - 1
+        info "{len(text)} bytes"
+"""
+        self.dev.deploy(src, board="sim")
+        self.assertEqual(self.dev.warnings, [])
+        st = self.dev.status()
+        self.assertEqual(st["limits"], {"str_bytes": 8192})
+        self.dev.params(word="0123456789")
+        self.dev.send("sim button 1")
+        self.dev.request("hello")
+        self.assertIn('"3000 bytes"', [n.words[1] for n in self.dev.notices if n.kind == "log"])
+        self.assertEqual(self.dev.status()["globals"][1], "0123456789" * 300)
+        frames = []
+        self.dev.on_frame = frames.append
+        self.dev.observe(True)                    # a keyframe first, with the 3000-byte text
+        self.dev.request("hello")
+        from flowscript.transport import decode_frame_line
+        mon = flowscript.Monitor(flowscript.compile(src))
+        for f in frames:
+            mon.feed(decode_frame_line(f[4:].encode()))
+        self.assertEqual(mon["text"], "0123456789" * 300)
+        self.assertNotIn("frame-dropped", [n.kind for n in self.dev.notices])
+
     def test_cli(self):
         src = os.path.join(self.dir, "b.fs")
         with open(src, "w") as f:

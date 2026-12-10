@@ -151,7 +151,7 @@ class Observe(unittest.TestCase):
         self.assertEqual(mon["global[0]"], m["presses"])
 
     def test_refused_result_and_faults(self):
-        m, frames = self.machine(label="x" * 100, str_len=16)        # too long for a string slot
+        m, frames = self.machine(label="x" * 100, str_bytes=64)       # can never fit in string memory
         faults = []
         m.start()
         m.send("press", 3, "ann")
