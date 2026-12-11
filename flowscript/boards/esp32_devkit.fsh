@@ -137,3 +137,24 @@ extern wifi_rssi() -> int
 event wifi_connected(str ssid, str ip)
 # The connection ended (reason: the Wi-Fi reason code).  The board looks for a known network again.
 event wifi_disconnected(str ssid, int reason)
+
+# ---- HTTP -----------------------------------------------------------------------------------
+# Requests to web servers over Wi-Fi: https (checked against the common root certificates)
+# or plain http.  Example: examples/http/ in the repository.
+#
+# Secrets: "${NAME}" in the URL or a header value is replaced on the board by its secret NAME,
+# so API keys never appear in the script, its recordings or the live view.  Set them on the
+# console: flowscript device --port P secret set NAME.  Only for https URLs.
+
+# Send a request: method "GET", "POST", "PUT", "PATCH", "DELETE" or "HEAD"; headers an object of
+# strings, or null; body null (none), a string (sent as text) or any other json value (sent
+# as JSON).  Returns its id (1, 2 ...): http_done comes once for it.  0 if 4 requests are
+# already waiting (no http_done then).  Requests run one at a time, in order.
+extern http_request(str method, str url, json headers, json body) -> int
+# The answer to request id: the HTTP status (200 ...) and the body, parsed if the server says
+# it is JSON, else its text as a string (null if empty; at most 16 KB).  A negative status
+# means no answer, with body null: -1 a bad request (method, URL, headers, an unknown
+# secret), -2 no Wi-Fi, -3 the server could not be reached, -4 TLS failed (its certificate),
+# -5 timeout, -6 the response is too large, -7 the body did not fit the program's memory or
+# is not valid JSON, -8 the board is out of memory.
+event http_done(int id, int status, json body)

@@ -81,6 +81,9 @@ typedef struct {
 #define FSDEV_NAME_MAX 32
 #define FSDEV_TOKEN_MIN 16
 #define FSDEV_TOKEN_MAX 64
+#define FSDEV_SECRETS 8                 /* secrets a device keeps (#FC secret, console only) */
+#define FSDEV_SECRET_NAME_MAX 15        /* A-Z, a-z, 0-9, '_' */
+#define FSDEV_SECRET_MAX 512            /* a value: printable ASCII, no spaces */
 
 /* Load the image of the active slot (or the built-in fallback), bind, apply the saved
  * parameters.  0, or -1 if there is no image that loads (the device still answers). */
@@ -97,6 +100,10 @@ int  fsdev_remote_line(fsdev *d, char *line, int *authed);
 void fsdev_name(fsdev *d, char *out, size_t cap);
 /* 1 if a token is set (only then should a port listen on the network). */
 int  fsdev_has_token(fsdev *d);
+/* The device's secret called name into out (NUL terminated): its length, or -1 if there is
+ * none (or it doesn't fit cap).  For the port's own use (fshttp fills them into requests):
+ * no request reads them back. */
+long fsdev_secret(fsdev *d, const char *name, char *out, size_t cap);
 /* Run to idle (after fs_post / fs_tick / fs_timer_expired). */
 void fsdev_run(fsdev *d);
 /* Post an event by name, then run to idle: 0, or -1 (not running, unknown, queue full). */

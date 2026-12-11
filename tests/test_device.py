@@ -435,6 +435,141 @@ class SimWifi(_SimBoard):
             self.assertIn(b"new password", f.read())
 
 
+HTTP_SRC = """flow httptest
+extern http_request(str method, str url, json headers, json body) -> int
+event http_done(int id, int status, json body)
+event ask(str method, str url, json headers, json body)
+event many(int n)
+json got = []
+int last = 0
+initial state main:
+    on ask(method, url, headers, body):
+        last = http_request(method, url, headers, body)
+        info "asked {last}"
+    on many(n):
+        int i = 0
+        while i < n:
+            int id = http_request("GET", "http://x/" + str(i), null, null)
+            info "id {id}"
+            i = i + 1
+    on http_done(id, status, body):
+        append(got, [id, status, body])
+"""
+
+
+class SimHttp(_SimBoard):
+    """HTTP (c/fshttp.c) on the sim board: it prints the requests, sim http-... answers."""
+
+    def setUp(self):
+        super().setUp()
+        self.dev.deploy(HTTP_SRC)          # (its own test events: not checked against the board)
+
+    def lines(self, *lines):
+        self.console.clear()
+        for line in lines:
+            if line.startswith("#FC "):
+                self.dev.request(line[4:])
+            else:
+                self.dev.send(line)
+        self.dev.request("hello")
+        return [c for c in self.console if c.startswith("HTTP")]
+
+    def got(self):
+        return self.dev.status()["globals"][0]
+
+    def test_example_fits_and_runs(self):
+        with open(os.path.join(EXAMPLES, "..", "http", "weather.fs")) as f:
+            src = f.read()
+        self.assertEqual(flowscript.boards.profile("xiao-esp32c6").check(flowscript.compile(src)), [])
+        self.dev.deploy(src, board="sim")
+        out = self.lines("sim wifi-up Home 192.168.1.20 -50")
+        self.assertEqual(out, ["HTTP 1 GET https://api.open-meteo.com/v1/forecast?latitude=55.68&longitude=12.57"
+                               "&current=temperature_2m"])
+        self.console.clear()
+        self.lines('sim http-reply 1 200 application/json;charset=utf-8 {"current": {"temperature_2m": 3.5}}')
+        self.assertIn("LED 0 0 40", self.console)
+
+    def test_requests_answers_and_secrets(self):
+        self.dev.set_secret("API_KEY", "s3cr3t-value")
+        self.dev.set_secret("Other_2", "x")
+        self.assertEqual(self.dev.secrets(), ["API_KEY", "Other_2"])
+        self.lines("sim wifi-up Home 192.168.1.20 -50")
+        out = self.lines('#FC post ask "POST" "https://api.example.com/v1?key=${API_KEY}" '
+                         '{"Authorization":"Bearer ${API_KEY}","X-Count":3} {"a":[1,2.5],"b":"c"}')
+        self.assertEqual(out, ["HTTP 1 POST https://api.example.com/v1?key=s3cr3t-value",
+                               "HTTP-HEADER Authorization: Bearer s3cr3t-value",
+                               "HTTP-HEADER X-Count: 3",
+                               'HTTP-BODY {"a":[1,2.5],"b":"c"} (application/json)'])
+        # one at a time: the second waits for the first's answer
+        self.assertEqual(self.lines('#FC post ask "PUT" "http://lan.local/t" null "plain text"'), [])
+        out = self.lines('sim http-reply 1 201 application/json {"ok": true, "n": [1, null]}')
+        self.assertEqual(out, ["HTTP 2 PUT http://lan.local/t", "HTTP-BODY plain text (text/plain; charset=utf-8)"])
+        self.lines("sim http-reply 2 200 text/plain hello there")
+        self.assertEqual(self.got(), [[1, 201, {"ok": True, "n": [1, None]}], [2, 200, "hello there"]])
+        # secrets: not over http, not unknown; the values never reach the program
+        self.lines('#FC post ask "GET" "http://x/${API_KEY}" null null',
+                   '#FC post ask "GET" "https://x/${NOPE}" null null',
+                   '#FC post ask "GET" "https://x/" {"A":"${API_KEY}","B":"${Other_2}"} null')
+        self.assertEqual(self.got()[2:], [[3, -1, None], [4, -1, None]])
+        self.assertEqual(self.lines("sim http-reply 5 204 - "), [])
+        self.assertEqual(self.got()[4], [5, 204, None])
+        self.assertNotIn("s3cr3t", str(self.dev.status()))
+        self.dev.clear_secret("API_KEY")
+        self.assertEqual(self.dev.secrets(), ["Other_2"])
+
+    def test_bad_requests(self):
+        self.lines("sim wifi-up Home 192.168.1.20 -50")
+        for ask in ['"FETCH" "http://x/" null null', '"GET" "ftp://x/" null null', '"GET" "http://x y/" null null',
+                    '"GET" "http://x/" [1] null', '"GET" "http://x/" {"A":[1]} null',
+                    '"GET" "http://x/" {"A B":"c"} null', '"GET" "http://x/" {"A":"line\\nbreak"} null']:
+            self.assertEqual(self.lines("#FC post ask " + ask), [], ask)
+        self.assertEqual([g[1] for g in self.got()], [-1] * 7)
+
+    def test_offline_queue_full_and_failures(self):
+        self.lines("#FC post many 6")
+        logs = [n.words[1] for n in self.dev.notices if n.kind == "log"]
+        self.assertEqual(logs[-6:], ['"id 1"', '"id 2"', '"id 3"', '"id 4"', '"id 0"', '"id 0"'])
+        self.dev.request("hello")
+        self.assertEqual(self.got(), [[i, -2, None] for i in range(1, 5)])     # no Wi-Fi
+        self.lines("sim wifi-up Home 192.168.1.20 -50")
+        self.assertEqual(self.lines("#FC post many 1"), ["HTTP 5 GET http://x/0"])
+        self.lines("sim http-fail 5 -4", "sim http-fail 5 -3")              # (only the first counts)
+        self.assertEqual(self.got()[4:], [[5, -4, None]])
+
+    def test_a_body_that_does_not_fit(self):
+        self.lines("sim wifi-up Home 192.168.1.20 -50", '#FC post ask "GET" "http://x/" null null')
+        big = os.path.join(self.dir, "big.json")
+        with open(big, "w") as f:
+            f.write("[" + ",".join(["[1,2,3,4,5,6,7,8]"] * 300) + "]")    # 3.6 KB of text, 40 KB in memory
+        self.lines("sim http-reply 1 200 application/json @" + big)
+        self.assertEqual(self.got(), [[1, -7, None]])
+        self.assertIn(11, [int(n.words[0]) for n in self.dev.notices if n.kind == "fault"])
+
+    def test_a_new_run_gets_no_old_answers(self):
+        self.lines("sim wifi-up Home 192.168.1.20 -50", '#FC post ask "GET" "http://x/a" null null')
+        self.dev.request("reset")
+        self.assertEqual(self.lines('#FC post ask "GET" "http://x/b" null null'), [])
+        out = self.lines("sim http-reply 1 200 text/plain old")             # the first run's
+        self.assertEqual(out, ["HTTP 1 GET http://x/b"])
+        self.lines("sim http-reply 1 200 text/plain new")
+        self.assertEqual(self.got(), [[1, 200, "new"]])
+
+    def test_secrets_on_the_console_only(self):
+        with self.assertRaises(DeviceError):
+            self.dev.set_secret("A", "has space")
+        with self.assertRaises(DeviceError):
+            self.dev.request("secret set bad-name x")
+        for i in range(8):
+            self.dev.set_secret("S%d" % i, "v%d" % i)
+        with self.assertRaises(DeviceError) as cm:
+            self.dev.set_secret("S8", "v")
+        self.assertEqual(cm.exception.code, "full")
+        self.dev.set_secret("S3", "new")                                     # replacing one is fine
+        self.reboot()
+        self.dev.request("hello")
+        self.assertEqual(sorted(self.dev.secrets()), ["S%d" % i for i in range(8)])
+
+
 class SimNet(_SimBoard):
     """Requests over the network (fsdev_remote_line; the sim's --listen): the token first."""
 

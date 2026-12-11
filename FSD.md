@@ -193,15 +193,24 @@ The rules:
 - **One client at a time.** A second one gets `#FR err busy`.
 - **Answers go to the requester.** The answer to a request goes only to whoever sent it, the
   console or the client. The device's own output (notices, frames) goes to both.
-- **Console only for some requests.** These requests change the name and the token, and
-  they are refused from the network (`#FR err denied`):
+- **Console only for some requests.** These requests change the name, the token and the
+  secrets, and they are refused from the network (`#FR err denied`):
 
 ```
 #FC name [NEW]                   -> #FR ok NAME             (NEW: 1..32 of a-z, 0-9, '-')
 #FC token                        -> #FR ok set|none
 #FC token set TOKEN | clear      -> #FR ok                  (16..64 of A-Z, a-z, 0-9, '-', '_')
 #FC auth TOKEN                   -> #FR ok                  (on the console: always)
+#FC secret                       -> #FR = secret NAME ...   #FR ok N     (the names only; also over the network)
+#FC secret set NAME VALUE        -> #FR ok                  (NAME: 1..15 of A-Z, a-z, 0-9, '_';
+                                                             VALUE: 1..512 printable, no spaces)
+#FC secret clear NAME            -> #FR ok
 ```
+
+**Secrets.** A device keeps up to 8 secrets in its key-value store. `${NAME}` in the URL or
+a header of an `http_request` (https only) becomes the secret's value on the device, so an
+API key never appears in the script, its recordings or the live view. No request reads a
+value back (`flowscript device secret set NAME` asks for it without echo).
 
 ## Decisions (from the review of the draft)
 

@@ -21,8 +21,8 @@ fsd: fsd.c fs_text.c fs_text.h flowscript.c flowscript.h
 
 # the device runtime on a desktop (fsdev.c with the "sim" board): tests, trying scripts
 # the "sim" board: the ESP32 boards' limits (flowscript/boards/esp32_devkit.fsh @limits)
-fsdev-sim: fsdev_sim.c fsdev.c fsdev.h fsble.c fsble.h fswifi.c fswifi.h fs_text.c fs_text.h flowscript.c flowscript.h
-	$(CC) $(ASANFLAGS) -DFS_MEM_BYTES=32768 -Werror -o $@ fsdev_sim.c fsdev.c fsble.c fswifi.c fs_text.c flowscript.c -lm
+fsdev-sim: fsdev_sim.c fsdev.c fsdev.h fsble.c fsble.h fswifi.c fswifi.h fshttp.c fshttp.h fs_text.c fs_text.h flowscript.c flowscript.h
+	$(CC) $(ASANFLAGS) -DFS_MEM_BYTES=32768 -Werror -o $@ fsdev_sim.c fsdev.c fsble.c fswifi.c fshttp.c fs_text.c flowscript.c -lm
 
 fsd-asan: fsd.c fs_text.c fs_text.h flowscript.c flowscript.h
 	$(CC) $(ASANFLAGS) $(FSD_FLAGS) -Werror -o $@ fsd.c fs_text.c flowscript.c -lm

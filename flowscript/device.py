@@ -300,6 +300,23 @@ class Device:
         save_token(name, token)
         return name, token
 
+    def secrets(self):
+        """The names of the device's secrets (never their values)."""
+        self.request("secret")
+        return [d.split(" ", 1)[1] for d in self.data if d.startswith("secret ")]
+
+    def set_secret(self, name, value):
+        """Keep a secret on the device (on the console): "${NAME}" in an http_request URL or
+        header becomes it on the device; scripts never see it.  NAME: 1..15 of A-Z, a-z, 0-9,
+        '_'; the value 1..512 printable characters without spaces."""
+        if not value or any(c <= " " or c > "~" for c in value) or value[0] in "\"{[":
+            raise DeviceError("arg", "a secret is 1..512 printable characters without spaces "
+                                     "(and doesn't start with a quote or a bracket)")
+        self.request("secret set %s %s" % (name, value))
+
+    def clear_secret(self, name):
+        self.request("secret clear " + name)
+
     def status(self):
         """{"run", "board", "image", "program", "slot", "state", "params", "globals", "faults", "stats",
         "limits"}  (limits: the VM's, e.g. {"mem_bytes": 32768}; empty from older firmware).
@@ -403,6 +420,8 @@ DEVICE_HELP = """flowscript device (--port SERIAL | --net HOST[:PORT] [--token T
   name [NEW]                            the device's name on the network (NEW: console only)
   token [set [TOKEN] | clear]           the network token (console only): set makes a random one
                                         and keeps it in ~/.flowscript/tokens.json for the name
+  secret [set NAME | clear NAME]        the secrets "${NAME}" stands for in http_request (console
+                                        only): set asks for the value; list shows only the names
   boards                                the supported boards
 
 --net reaches a device over Wi-Fi: its name ("kitchen.local") or address, port 4747.  The
@@ -478,6 +497,17 @@ def device_main(argv):
             dev.request("token clear")
             save_token(dev.request("name")[1], None)
             print("token cleared: the device takes no network clients")
+        elif cmd == "secret" and not rest:
+            for name in dev.secrets():
+                print(name)
+        elif cmd == "secret" and len(rest) == 2 and rest[0] == "set":
+            import getpass
+            value = getpass.getpass("value of %s: " % rest[1]) if sys.stdin.isatty() else sys.stdin.readline().strip()
+            dev.set_secret(rest[1], value)
+            print("secret %s set" % rest[1])
+        elif cmd == "secret" and len(rest) == 2 and rest[0] == "clear":
+            dev.clear_secret(rest[1])
+            print("secret %s cleared" % rest[1])
         elif cmd == "status":
             dev.request("status")
             for d in dev.data:

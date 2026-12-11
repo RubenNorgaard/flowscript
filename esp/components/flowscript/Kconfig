@@ -77,4 +77,18 @@ menu "FlowScript"
             the program boots fresh after waking (a '#FN sleep-nosnapshot' line says so).
             Its strings and json values count: up to FLOWSCRIPT_MEM_BYTES of them.
 
+    config FLOWSCRIPT_HTTP_BODY_MAX
+        int "Largest HTTP response body a script takes (http_request)"
+        default 16384
+        range 1024 131072
+        help
+            A larger body is refused: http_done gets status -6.  The body is held on the
+            heap while it arrives; as json in the program it takes its share of
+            FLOWSCRIPT_MEM_BYTES (http_done gets -7 if it doesn't fit).
+
+    config FLOWSCRIPT_HTTP_TIMEOUT_MS
+        int "Timeout of an HTTP request, ms"
+        default 15000
+        range 1000 120000
+
 endmenu

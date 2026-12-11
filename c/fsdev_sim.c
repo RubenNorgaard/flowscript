@@ -23,6 +23,12 @@
  * and Wi-Fi (fswifi): "WIFI on|off N" when the list or wifi_enable changes, and
  *   sim wifi-up SSID IP RSSI            connected to a known network (wifi_connected)
  *   sim wifi-down REASON                the connection dropped (wifi_disconnected)
+ * and HTTP (fshttp): a request is printed as "HTTP ID METHOD URL", its headers as
+ * "HTTP-HEADER Name: value" and its body as "HTTP-BODY TEXT" (secrets filled in, as the
+ * server would see them); it is sent only while Wi-Fi is up (sim wifi-up).  Then
+ *   sim http-reply ID STATUS TYPE BODY  the answer (TYPE: its Content-Type, "-" none; BODY:
+ *                                       the rest of the line, may be empty; @FILE: the file's bytes)
+ *   sim http-fail ID CODE               it failed (a negative status, fshttp.h)
  * deep_sleep(ms) snapshots the program, "reboots" (init again) and resumes it with wake(1),
  * as the ESP port does with RTC memory.
  */
@@ -40,6 +46,7 @@
 
 #include "fsble.h"
 #include "fsdev.h"
+#include "fshttp.h"
 #include "fs_text.h"
 #include "fswifi.h"
 
@@ -49,6 +56,7 @@ static int gpio_in[64], gpio_watched[64], adc[16], sleep_ms = -1;
 static fsdev dev;
 static fsble ble;
 static fswifi wifi;
+static fshttp http;
 static uint8_t *slots[2];
 static size_t slot_size[2];
 static uint8_t *builtin;
@@ -369,10 +377,57 @@ static void sim_wifi(char *w)
     }
 }
 
+/* ---- the sim board's HTTP: printed, and answered by "sim http-..." lines ---- */
+static int http_online(void *u)
+{
+    (void)u;
+    return wifi.network[0] != 0;
+}
+
+static int http_start(fshttp *h, const fshttp_req *r, void *u)
+{
+    const char *l = r->headers;
+    (void)h; (void)u;
+    printf("HTTP %d %s %s\n", r->id, r->method, r->url);
+    while (l && *l) {
+        const char *e = strchr(l, '\n');
+        printf("HTTP-HEADER %.*s\n", (int)(e - l), l);
+        l = e + 1;
+    }
+    if (r->body)
+        printf("HTTP-BODY %s (%s)\n", r->body, r->content_type);
+    return 0;
+}
+
+static const fshttp_port http_port = {http_start, http_online, NULL, NULL};
+
+static void sim_http(char *w)
+{
+    int id = 0, status = 0, at = 0;
+    char type[128];
+    if (sscanf(w, "http-reply %d %d %127s %n", &id, &status, type, &at) == 3) {
+        char *body = w + at;
+        size_t n = strlen(body);
+        uint8_t *file = NULL;
+        while (n && (body[n - 1] == '\n' || body[n - 1] == '\r'))
+            n--;
+        body[n] = 0;
+        if (body[0] == '@' && (file = read_all(body + 1, &n)) == NULL) {
+            printf("#FN sim cannot read %s\n", body + 1);
+            return;
+        }
+        fshttp_answer(&http, id, status, fshttp_is_json(type), file ? (const char *)file : body, n);
+        free(file);
+    } else if (sscanf(w, "http-fail %d %d", &id, &status) == 2) {
+        fshttp_answer(&http, id, status, 0, NULL, 0);
+    }
+}
+
 static void booting(void *u)
 {
     (void)u;
     fsble_reset(&ble);
+    fshttp_reset(&http);
 }
 
 static void bind_board(fs_vm *vm, void *u)
@@ -380,6 +435,7 @@ static void bind_board(fs_vm *vm, void *u)
     (void)u;
     fsble_bind(&ble, vm);
     fswifi_bind(&wifi, vm);
+    fshttp_bind(&http, vm);
     fs_bind(vm, "led", x_led);
     fs_bind(vm, "gpio_write", x_gpio_write);
     fs_bind(vm, "gpio_read", x_gpio_read);
@@ -465,6 +521,7 @@ static void maybe_sleep(void)
     sleep_ms = -1;
     memset(gpio_watched, 0, sizeof gpio_watched);
     fsble_reset(&ble);                  /* the radio is off after deep sleep (RAM is gone) */
+    fshttp_reset(&http);
     fsdev_init(&dev, &port, builtin, builtin_len);
     printf("#FN woke %s\n", fsdev_start(&dev, n > 0 && n <= (int)sizeof snap ? snap : NULL, n > 0 ? (size_t)n : 0));
     fsdev_post(&dev, "wake", &cause, 1);
@@ -477,6 +534,7 @@ static int console_line(char *line)
     char *w = line;
     if (fsdev_line(&dev, line)) {
         wifi_events();
+        fshttp_poll(&http);
         maybe_sleep();
         return 1;
     }
@@ -511,10 +569,13 @@ static int console_line(char *line)
         sim_ble(w);
     } else if (!strncmp(w, "wifi-", 5)) {
         sim_wifi(w);
+    } else if (!strncmp(w, "http-", 5)) {
+        sim_http(w);
     } else if (!strncmp(w, "quit", 4)) {
         return 0;
     }
     wifi_events();
+    fshttp_poll(&http);
     maybe_sleep();
     printf("#FN sim ok\n");
     fflush(stdout);
@@ -571,6 +632,7 @@ static void client_bytes(const char *b, size_t n)
         }
         replying = REPLY_ALL;
         wifi_events();
+        fshttp_poll(&http);
         maybe_sleep();
     }
 }
@@ -662,11 +724,14 @@ int main(int argc, char **argv)
         gpio_in[i] = 1;             /* inputs with pull-ups */
     fsble_init(&ble, &ble_port);
     fswifi_init(&wifi, &wifi_port);
+    fshttp_init(&http, &http_port, &dev);
     printf("fsdev-sim: board sim\n");
-    if (fsdev_init(&dev, &port, builtin, builtin_len) == 0)
+    if (fsdev_init(&dev, &port, builtin, builtin_len) == 0) {
         printf("fsdev-sim: %s\n", fsdev_start(&dev, NULL, 0));
-    else
+        fshttp_poll(&http);
+    } else {
         printf("fsdev-sim: no program\n");
+    }
     if (listen_port && listen_on(listen_port)) {
         fprintf(stderr, "fsdev-sim: cannot listen on port %d\n", listen_port);
         return 1;

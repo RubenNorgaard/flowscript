@@ -343,7 +343,10 @@ or as a central that scans and connects (`ble_*`, examples in `examples/ble/`). 
 board keeps a list of Wi-Fi networks in flash and connects to them on its own (`wifi_*`;
 `examples/wifi/wifi_setup.fs` manages the list from a phone over BLE). Once it is on Wi-Fi and
 has a token, `flowscript device --net NAME.local ...` and `flowscript view app.fs
-tcp://NAME.local` work as they do over USB. `deploy` checks the
+tcp://NAME.local` work as they do over USB. Scripts call web servers with
+`http_request(method, url, headers, body)` and get `http_done(id, status, body)`, with JSON
+bodies as `json` values (https with the common root certificates; API keys stay on the board
+as secrets, `${NAME}`; `examples/http/weather.fs`). `deploy` checks the
 script against the board first. The device writes the new image to the slot that isn't
 running and switches only if the image loads and binds. Parameters survive reboots and
 deploys. `flowscript.device.Device` does the same from Python. `make -C c fsdev-sim` builds

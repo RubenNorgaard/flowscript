@@ -1,0 +1,10 @@
+# flowscript run examples/http/weather.fs examples/http/weather.scenario --board xiao-esp32c6
+extern http_request 1
+post wifi_connected "Home" "192.168.1.20"
+post http_done 1 200 {"current":{"temperature_2m":12.5,"time":"2026-12-11T10:00"},"latitude":55.68}
+extern http_request 2
+tick 900000
+post http_done 2 -5 null
+extern http_request 3
+tick 900000
+post http_done 3 200 {"current":{"temperature_2m":-2}}

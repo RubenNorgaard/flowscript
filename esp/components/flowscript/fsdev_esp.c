@@ -36,6 +36,7 @@
 #include "fsdev_esp.h"
 #include "fsnet_esp.h"
 #include "fswifi_esp.h"
+#include "fshttp_esp.h"
 
 #define PART_SUBTYPE 0x40
 #define RTC_MAGIC 0x46534e50u           /* "FSNP" */
@@ -426,6 +427,7 @@ static void bind_board(fs_vm *vm, void *u)
     fs_bind(vm, "deep_sleep", x_deep_sleep);
     fsble_esp_bind(vm);
     fswifi_esp_bind(vm);
+    fshttp_esp_bind(vm);
     for (i = 0; i < config.n_externs; i++)
         fs_bind(vm, config.externs[i].name, config.externs[i].fn);
     fs_set_clock(vm, clock_ms);
@@ -435,6 +437,7 @@ static void booting(void *u)
 {
     (void)u;
     fsble_esp_booting();
+    fshttp_esp_reset();
 }
 
 static void go_to_sleep(void)
@@ -503,6 +506,7 @@ static void fs_task(void *arg)
                 free(m.strs);
             }
         }
+        fshttp_esp_poll();          /* answers raise http_done; the next request starts */
         now = esp_timer_get_time();
         if (now - last >= 1000) {
             int32_t ms = (int32_t)((now - last) / 1000);
@@ -526,7 +530,7 @@ esp_err_t fsdev_esp_post(const char *event, const fs_value *args, int n)
     for (i = 0; i < n; i++)
         if (args[i].type == FS_STR)
             return ESP_ERR_INVALID_ARG;     /* a VM's string: pass its text, fs_cstr(fs_str(...)) */
-        else if (args[i].type == FS_CSTR)
+        else if (args[i].type == FS_CSTR || args[i].type == FS_JSONTEXT)
             need += strlen(args[i].as.c) + 1;
     strcpy(m.event, event);
     memcpy(m.args, args, sizeof args[0] * (size_t)n);
@@ -535,7 +539,7 @@ esp_err_t fsdev_esp_post(const char *event, const fs_value *args, int n)
         if (!(m.strs = malloc(need)))
             return ESP_ERR_NO_MEM;
         for (i = 0; i < n; i++)
-            if (args[i].type == FS_CSTR) {
+            if (args[i].type == FS_CSTR || args[i].type == FS_JSONTEXT) {
                 size_t len = strlen(args[i].as.c) + 1;
                 memcpy(m.strs + at, args[i].as.c, len);
                 m.args[i].as.c = m.strs + at;
@@ -573,6 +577,7 @@ esp_err_t fsdev_esp_start(const fsdev_esp_config *cfg)
     queue = xQueueCreate(16, sizeof(msg_t));
     fsble_esp_init();
     fswifi_esp_init(kv_set, kv_get);
+    fshttp_esp_init(&dev);
     if (!queue)
         return ESP_ERR_NO_MEM;
     console_init();

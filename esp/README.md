@@ -51,6 +51,11 @@ Firmware adds its own externs with `cfg.externs` and raises its own events with
 
 ## Build and flash
 
+Since 0.17 the firmware has a 2.5 MB app partition (`partitions.csv`, for HTTPS). A board
+flashed with an older build needs one full `idf.py flash`. The program deployed to it is
+lost then (the image slots move, so the board runs its built-in program until you deploy
+again). Its Wi-Fi networks, parameters and token stay (NVS is where it was).
+
 ```
 cd esp/examples/blink
 idf.py set-target esp32c6
@@ -191,3 +196,53 @@ The token is checked before anything else, and a board with no token takes no ne
 clients at all. The token and the name can only be changed over USB (`token clear` turns
 the network off again). Another computer needs `--token T` or `$FLOWSCRIPT_TOKEN`. The
 connection itself is not encrypted, so use it on a network you trust.
+
+## HTTP
+
+Once the board is on Wi-Fi, a script can call web servers: https (checked against the
+common root certificates of ESP-IDF's bundle) or plain http.
+
+```
+extern http_request(str method, str url, json headers, json body) -> int
+event http_done(int id, int status, json body)
+
+id = http_request("GET", "https://api.open-meteo.com/v1/forecast?latitude=55.7&longitude=12.6&current=temperature_2m", null, null)
+on http_done(id, status, body):
+  if status == 200:
+    info "it is {float(body[\"current\"][\"temperature_2m\"])} C"
+```
+
+- **The request.** Methods `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`. Headers are an
+  object of strings (or `null`). The body is `null` (none), a string (sent as text) or any
+  other json value (sent as JSON, `Content-Type: application/json` unless a header says
+  otherwise).
+- **The answer.** `http_request` returns an id, and `http_done` comes once for it. Requests
+  run one at a time, in order; at most 4 wait (then `http_request` returns 0 and nothing
+  comes). The body is parsed if the server says it is JSON (`application/json`,
+  `application/...+json`), otherwise it is the text as a json string, or `null` if empty.
+  Redirects are followed.
+- **Negative statuses** mean no answer (the body is `null`): -1 a bad request (method, URL,
+  headers, an unknown secret), -2 no Wi-Fi, -3 the server could not be reached, -4 TLS
+  failed (its certificate), -5 timeout (15 s), -6 the body is larger than 16 KB, -7 the body
+  did not fit the program's memory (fault 11) or is not valid JSON (fault 13), -8 the board
+  ran out of memory.
+- **A new run gets no old answers.** After a deploy, a reset or a wake from deep sleep, the
+  requests of the run before are forgotten.
+
+The body limit and the timeout are Kconfig options (`FLOWSCRIPT_HTTP_BODY_MAX`,
+`FLOWSCRIPT_HTTP_TIMEOUT_MS`). A 16 KB JSON body takes roughly that much of the program's
+32 KB memory, more if it holds many small arrays and objects. `examples/http/weather.fs` shows
+the temperature on the LED; on the desktop simulator, `sim http-reply` plays the server.
+
+**Secrets.** Keep API keys on the board, not in the script:
+
+```
+flowscript device --port /dev/cu.usbmodem101 secret set WEATHER_KEY     # asks for the value
+flowscript device --port /dev/cu.usbmodem101 secret                     # the names only
+```
+
+`${WEATHER_KEY}` in the URL or a header value then becomes the key on the board, only for
+https URLs. The script, its recordings and the live view see `${WEATHER_KEY}`, never the
+key. Secrets are set and cleared over USB only, up to 8 of them, and are stored in NVS
+as plain text, like the Wi-Fi passwords. A script can still send a secret to any https
+server it names, so deploy only scripts you trust on a board that holds secrets.

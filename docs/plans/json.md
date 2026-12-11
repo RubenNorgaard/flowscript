@@ -224,6 +224,23 @@ for k in obj:
   `@limits mem_bytes=32768`). The observation frame buffer (2 × memory + 4 KB) is taken
   from the heap only while observing.
 
+## Settled in 0.17 (HTTPS)
+- `http_request(str method, str url, json headers, json body) -> int` and
+  `event http_done(int id, int status, json body)`. The id is 0 only when 4 requests are
+  already waiting (then no event); every other failure comes as `http_done` with a negative
+  status, so a script handles every outcome in one place.
+- The response body is parsed when Content-Type says JSON, else it is the text as a json
+  string. A body that doesn't fit the VM (or isn't valid JSON) gives -7: the post is retried
+  without the body, and the fault (11/13/14) is reported.
+- Secrets: `${NAME}` in the URL and header values, filled in by `c/fshttp.c` on the device,
+  https only; `#FC secret set|clear` on the console (8 of them, in one key-value entry). The
+  VM, recordings and observation only ever see `${NAME}`.
+- Portable core `c/fshttp.c` (queue, request building, delivery between handlers via
+  `fshttp_poll`); `fshttp_esp.c` runs one request at a time on a worker task with
+  esp_http_client (redirects, certificate bundle "common", dynamic TLS buffers, 16 KB body,
+  15 s timeout); the simulator prints requests and `sim http-reply/http-fail` answer them.
+- Factory partition 1.5 → 2.5 MB: the C6 image is 1.56 MB with HTTPS.
+
 ## Open points for later
 - Snapshots store json as canonical text, so a float that doesn't round-trip in 15 digits
   and the containers' spare capacity are not restored exactly (the binary form of

@@ -558,6 +558,117 @@ static void req_token(fsdev *d, char **w, int n)
     out(d, "#FR ok\n");
 }
 
+/* ---- secrets: "NAME VALUE\n" lines under the key "secrets" ------------------------------------- */
+#define SECRETS_CAP (FSDEV_SECRETS * (FSDEV_SECRET_NAME_MAX + FSDEV_SECRET_MAX + 2) + 1)
+
+static char *secrets_load(fsdev *d)
+{
+    char *s = malloc(SECRETS_CAP);
+    long n;
+    if (!s)
+        return NULL;
+    n = d->port->kv_get ? d->port->kv_get("secrets", s, SECRETS_CAP - 1, d->port->user) : -1;
+    s[n > 0 ? n : 0] = 0;
+    return s;
+}
+
+/* the line of name in s, or NULL */
+static char *secret_line(char *s, const char *name)
+{
+    size_t k = strlen(name);
+    while (*s) {
+        if (!strncmp(s, name, k) && s[k] == ' ')
+            return s;
+        s = strchr(s, '\n');
+        if (!s)
+            break;
+        s++;
+    }
+    return NULL;
+}
+
+long fsdev_secret(fsdev *d, const char *name, char *out, size_t cap)
+{
+    char *s = secrets_load(d), *l, *v;
+    long n = -1;
+    if (!s)
+        return -1;
+    if ((l = secret_line(s, name)) != NULL) {
+        v = l + strlen(name) + 1;
+        n = (long)(strchr(v, '\n') - v);
+        if ((size_t)n < cap) {
+            memcpy(out, v, (size_t)n);
+            out[n] = 0;
+        } else {
+            n = -1;
+        }
+    }
+    memset(s, 0, SECRETS_CAP);
+    free(s);
+    return n;
+}
+
+static int secret_name_ok(const char *s)
+{
+    size_t n = strlen(s), i;
+    if (n < 1 || n > FSDEV_SECRET_NAME_MAX)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') ||
+              (s[i] >= '0' && s[i] <= '9') || s[i] == '_'))
+            return 0;
+    return 1;
+}
+
+static void req_secret(fsdev *d, char **w, int n)
+{
+    char *s, *l;
+    int count = 0, kept;
+    if (n != 1 && d->remote)
+        ERR("denied secrets are changed on the console");
+    if (!(s = secrets_load(d)))
+        ERR("mem no memory");
+    if (n == 1) {                       /* the names, never the values */
+        for (l = s; *l; l = strchr(l, '\n') + 1, count++)
+            outf(d, "#FR = secret %.*s\n", (int)(strchr(l, ' ') - l), l);
+        free(s);
+        outf(d, "#FR ok %d\n", count);
+        return;
+    }
+    if (!((n == 4 && !strcmp(w[1], "set")) || (n == 3 && !strcmp(w[1], "clear"))) || !secret_name_ok(w[2])) {
+        free(s);
+        ERR("arg secret [set NAME VALUE | clear NAME]: a NAME is 1..%d of A-Z, a-z, 0-9 and '_'",
+            FSDEV_SECRET_NAME_MAX);
+    }
+    if (n == 4) {
+        size_t len = strlen(w[3]), i;
+        for (i = 0; i < len && w[3][i] > ' ' && w[3][i] < 127; i++)
+            ;
+        if (len < 1 || len > FSDEV_SECRET_MAX || i < len) {
+            free(s);
+            ERR("arg a secret is 1..%d printable characters without spaces", FSDEV_SECRET_MAX);
+        }
+    }
+    if ((l = secret_line(s, w[2])) != NULL)     /* the old value goes */
+        memmove(l, strchr(l, '\n') + 1, strlen(strchr(l, '\n') + 1) + 1);
+    for (l = s; *l; l = strchr(l, '\n') + 1)
+        count++;
+    if (n == 4) {
+        if (count >= FSDEV_SECRETS) {
+            free(s);
+            ERR("full a device keeps %d secrets", FSDEV_SECRETS);
+        }
+        l = s + strlen(s);
+        snprintf(l, SECRETS_CAP - (size_t)(l - s), "%s %s\n", w[2], w[3]);
+    }
+    kept = d->port->kv_set && d->port->kv_set("secrets", s, strlen(s), d->port->user) == 0;
+    memset(s, 0, SECRETS_CAP);
+    free(s);
+    if (!kept)
+        ERR("flash the secrets were not kept");
+    out(d, "#FR ok\n");
+}
+
 static void request(fsdev *d, char **w, int n);
 
 int fsdev_remote_line(fsdev *d, char *line, int *authed)
@@ -623,6 +734,8 @@ static void request(fsdev *d, char **w, int n)
         req_name(d, w, n);
     } else if (!strcmp(w[0], "token")) {
         req_token(d, w, n);
+    } else if (!strcmp(w[0], "secret")) {
+        req_secret(d, w, n);
     } else if (!strcmp(w[0], "auth")) {
         out(d, "#FR ok\n");                    /* (the console needs none) */
     } else if (!strcmp(w[0], "status") && n == 1) {
