@@ -37,9 +37,6 @@ class Errors(unittest.TestCase):
 
     def test_where_json_is_not_allowed(self):
         self.bad("param json p = 1\n", "a parameter cannot be json")
-        self.bad("extern f(json j)\n", "json in extern signatures is not supported yet")
-        self.bad("extern f() -> json\n", "json in extern signatures is not supported yet")
-        self.bad("event e(json j)\n", "json event parameters are not supported yet")
         self.bad("int n = 1\njson j = [n]\n", "a json variable starts with a constant")
         self.bad('json j = {"a": 1, "a": 2}\n', 'key "a" is given twice')
 
@@ -114,6 +111,82 @@ class Semantics(unittest.TestCase):
         self.assertEqual(trace, [11])
         # growing from 16 slots (8 + 16 * 12 = 200 bytes) to 32 (392) needs both at once: 592 > 512
         self.assertEqual(len(vm.globals[0].items), 16)
+
+
+HOST = """extern fetch(str url) -> json
+extern show(json doc)
+event got(json doc, int n)
+event go
+json last
+state main:
+  on go:
+    last = fetch("u")
+    show(last)
+  on got(doc, n):
+    last = doc
+"""
+
+
+class HostBoundary(unittest.TestCase):
+    def test_format_8_only_with_json_in_signatures(self):
+        from flowscript.bytecode import Program
+        _a, prog, _ = compile_source(HOST)
+        img = prog.to_bytes()
+        self.assertEqual(int.from_bytes(img[4:6], "little"), 8)
+        back = Program.from_bytes(img)
+        self.assertEqual(back.externs, prog.externs)
+        self.assertEqual(back.events, prog.events)
+        _a, p7, _ = compile_source(boot("json j = [1]"))
+        self.assertEqual(int.from_bytes(p7.to_bytes()[4:6], "little"), 7)
+        bad = bytearray(img)
+        bad[4:6] = (7).to_bytes(2, "little")
+        with self.assertRaises(ValueError):
+            Program.from_bytes(bytes(bad))
+
+    def test_plain_python_in_and_out(self):
+        from flowscript import Machine
+        shown = []
+        _a, prog, _ = compile_source(HOST)
+        m = Machine(prog, externs={"fetch": lambda u: {"a": [1, 2.5, None, True, "x"], "u": u},
+                                   "show": shown.append})
+        m.start()
+        m.send("go")
+        self.assertEqual(shown, [{"a": [1, 2.5, None, True, "x"], "u": "u"}])
+        self.assertTrue(m.send("got", [1, {"k": "v"}], 2))
+        self.assertEqual(J.to_python(m.vm.globals[0]), [1, {"k": "v"}])
+        self.assertTrue(m.send("got", 2 ** 40, 0))          # outside the int range: a float
+        self.assertEqual(m.vm.globals[0], float(2 ** 40))
+
+    def test_text_and_faults(self):
+        vm, trace = run(HOST, externs={"fetch": lambda vm, a: J.JText(b'{"a" 1}'), "show": lambda vm, a: 0})
+        self.assertTrue(vm.post("got", J.JText(b'{"t":[true]}'), 1))
+        vm.run()
+        self.assertEqual(text(vm, 0), '{"t":[true]}')
+        self.assertFalse(vm.post("got", J.JText(b"[1,"), 1))
+        self.assertFalse(vm.post("got", J.JText(b"[" * 17 + b"]" * 17), 1))
+        vm.post("go")
+        vm.run()
+        self.assertEqual(trace, [13, 14, 13])
+        with self.assertRaises(TypeError):
+            vm.post("got", object(), 1)
+
+    def test_raise_event_copies(self):
+        src = boot('json d = {"a": [1]}\nraise_event got(d, 1)\nd["a"][0] = 9',
+                   "event got(json doc, int n)\njson last\n") + "  on got(doc, n):\n    last = doc\n"
+        vm, trace = run(src)
+        self.assertEqual(text(vm, 0), '{"a":[1]}')
+
+    def test_binary_form_is_exact(self):
+        vm, _ = run(boot("json j = []"), mem_bytes=4096)
+        for v in [None, True, -2 ** 31, 2 ** 31 - 1, 0.1 + 0.2, float("nan"),
+                  [1, [2, {"k": "v"}]], {"a": {"b": []}}]:
+            made = J.from_python(vm, v)
+            if J.is_container(made):
+                J.append(vm, made, 5) if type(made) is J.JArr else None
+            again = J.from_blob(vm, J.blob(made))
+            self.assertEqual(J.blob(again), J.blob(made))
+            if J.is_container(made):
+                self.assertEqual(again.cap, made.cap)
 
 
 class Tools(unittest.TestCase):

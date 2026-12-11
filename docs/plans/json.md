@@ -197,10 +197,37 @@ for k in obj:
 - Costs: a container is 8 + 12 bytes per slot (array) or 8 + 16 (object); made whole with
   exact capacity; when full it grows to 4 slots if it had fewer than 2, else twice as
   many. Nesting deeper than `FS_JSON_DEPTH` is fault 14.
-- json is not yet allowed in extern and event signatures (0.16, with the host API).
-- `FS_NO_JSON` leaves out about 11 KB of code on a Cortex-M4.
+- json was not yet allowed in extern and event signatures (done in 0.16).
+- `FS_NO_JSON` leaves out about 11 KB of code on a Cortex-M4 (13 KB in 0.16).
+
+## Settled in 0.16
+- Image format 8, written only when an extern or event signature has json: an extern's
+  return type 6; a json parameter is marked in the bool mask with type bits 01. A 0.15 VM
+  refuses it (`FS_ERR_VERSION`), and a format-7 image with that encoding is refused.
+- Into the VM: `fs_jsontext(text)`, `fs_null()`, scalars, `fs_cstr` for a string, or a json
+  value the VM gave the host (copied). Python: `JText`, plain Python values, JBlob.
+  `raise_event` hands the queued event a copy.
+- Out: `fs_json_kind/len/index/get/key` read in place (no `fs_json_format`: `fs_format`
+  already writes canonical text). Python's `Machine` converts to plain lists and dicts.
+- Recordings carry json in a binary form (the value as it is in memory: float bits and
+  capacities), so a replay makes exactly the same blocks; snapshots keep canonical text.
+  XFAULT and the observation CALL keep refused json text.
+- Observation stream version 4 for format-8 images: the refused marker moved from 6
+  (now json) to 255.
+- json needs floats: the compiler sets the float flag for json programs, and
+  `FS_NO_FLOAT` builds have no json (a C build without floats faulted on `2.5` where Python
+  did not).
+- Scenario and console words starting with `{` or `[` run to the matching bracket.
+  Scenarios must write json in canonical form, since the replay shows the values the VM
+  made.
+- ESP32 boards: 32 KB of memory for strings and json (`CONFIG_FLOWSCRIPT_MEM_BYTES`,
+  `@limits mem_bytes=32768`). The observation frame buffer (2 × memory + 4 KB) is taken
+  from the heap only while observing.
 
 ## Open points for later
+- Snapshots store json as canonical text, so a float that doesn't round-trip in 15 digits
+  and the containers' spare capacity are not restored exactly (the binary form of
+  recordings could serve here too, with a snapshot version 2).
 - Whether `for` also gets an index form (`for i, x in arr:`).
 - Int literals beyond the int range wrap silently today (`3000000000` becomes
   `-1294967296`, also inside a json literal); a compile error would be kinder.

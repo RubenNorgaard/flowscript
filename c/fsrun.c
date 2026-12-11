@@ -183,7 +183,7 @@ static fs_value stub(fs_vm *v, const fs_value *args, int argc, void *user)
         return fs_int(0);
     }
     if (!stub_set[idx])
-        r = ret == FS_STR ? fs_empty_str() :
+        r = ret == FS_STR ? fs_empty_str() : ret == FS_JSON ? fs_null() :
 #if FS_HAS_FLOAT
             ret == FS_FLOAT ? fs_float(0.0) :
 #endif
@@ -364,6 +364,13 @@ static fs_value parse_value(int t, const char *text, char *buf, int size)
         return fs_float(f);
     }
 #endif
+#if FS_HAS_JSON
+    case FS_JSON:                               /* json text, parsed by the VM */
+        if ((int)strlen(text) >= size)
+            die("json too long in scenario", NULL);
+        strcpy(buf, text);
+        return fs_jsontext(buf);
+#endif
 #if FS_HAS_STR
     case FS_STR:
         if (unquote(text, buf, size) < 0) {
@@ -407,7 +414,8 @@ static fs_value parse_value(int t, const char *text, char *buf, int size)
 #define MAX_WORDS 64
 
 /* runner.split_words: whitespace separated; a word starting with '"' runs to the
- * closing quote (backslash escapes); '#' outside quotes starts a comment. */
+ * closing quote (backslash escapes), one starting with '{' or '[' to the matching
+ * bracket (outside strings); '#' outside quotes starts a comment. */
 static int split_words(char *line, char **w)
 {
     int starts[MAX_WORDS], ends[MAX_WORDS], n = 0, i = 0, len = (int)strlen(line), k;
@@ -425,6 +433,23 @@ static int split_words(char *line, char **w)
             while (j < len && line[j] != '"')
                 j += line[j] == '\\' ? 2 : 1;
             j = j + 1 < len ? j + 1 : len;
+        } else if (c == '{' || c == '[') {     /* json: to the matching bracket */
+            int level = 0;
+            while (j < len) {
+                if (line[j] == '"') {
+                    j++;
+                    while (j < len && line[j] != '"')
+                        j += line[j] == '\\' ? 2 : 1;
+                } else if (line[j] == '{' || line[j] == '[') {
+                    level++;
+                } else if ((line[j] == '}' || line[j] == ']') && --level == 0) {
+                    j++;
+                    break;
+                }
+                j++;
+            }
+            if (j > len)
+                j = len;
         }
         while (j < len && !is_ws((unsigned char)line[j]) && line[j] != '#')
             j++;

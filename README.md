@@ -464,10 +464,13 @@ if reply["status"]["code"] == 200:      # a missing key gives null, so this is s
 
 json values are values, not references: `b = a` copies, so changing `b` never changes
 `a`. They compare deeply with `==`, and `has get keys kind len remove` work on them (SPEC
-3.3).
+3.3). Externs and events can take and return json (`extern http_get(str url) -> json`,
+`event reply(json doc, int status)`): a Python host passes and gets plain `None`, `bool`,
+numbers, `str`, `list` and `dict`; a C host hands over JSON text and reads values in place
+(below, SPEC 7.3).
 
 Strings and json values made at run time share one block of memory inside the VM
-(`FS_MEM_BYTES`, default 1152 bytes; 8 KB on the ESP32 boards; `FS_STR_BYTES` before 0.15):
+(`FS_MEM_BYTES`, default 1152 bytes; 32 KB on the ESP32 boards; `FS_STR_BYTES` before 0.15):
 any size and any number of them, as long as the ones in use fit. When it is full, the VM
 reclaims what nothing refers to and compacts the rest. There is no heap, and running out
 is a fault like any other. `examples/pct_pid.fs` is a
@@ -642,9 +645,29 @@ Like every VM call, `fs_timer_expired` and `fs_run` must not interrupt a running
 A timer belongs to the state whose handler started it and stops automatically when
 that state is left; in this mode the VM then calls `on_timer(..., start = 0, ...)`.
 
-A json global reads as an `FS_JSON` value (`FS_NULL` for null) through `fs_global()`, and
-`fs_format()` writes its text; a script hands json to an extern as text with
-`json_text()`. (json in extern and event signatures is planned.)
+**json** (SPEC 7.3). A json argument or result is handed over as JSON text, which the VM
+parses into its memory (invalid text: fault 13), or as a scalar; the host reads the json
+it is given in place with the `fs_json_*` accessors (or `fs_format()` for its text):
+
+```c
+static fs_value x_http_get(fs_vm *vm, const fs_value *args, int argc, void *user)
+{
+    return fs_jsontext(response_body);            /* extern http_get(str url) -> json */
+}
+
+static fs_value x_publish(fs_vm *vm, const fs_value *args, int argc, void *user)
+{                                                 /* extern publish(json body) */
+    fs_value temp = fs_json_get(vm, args[0], "temp");      /* FS_NULL if missing */
+    int i, n = fs_json_len(vm, fs_json_get(vm, args[0], "tags"));
+    ...
+}
+
+fs_value doc = fs_jsontext("{\"status\": 200, \"items\": [1, 2]}");
+fs_post(&vm, fs_event_id(&vm, "reply"), (fs_value[]){doc, fs_int(200)}, 2);
+```
+
+A json global reads as an `FS_JSON` value (`FS_NULL` for null, or a scalar) through
+`fs_global()`. Images with json in a signature are format 8; others keep their format.
 
 See [`c/flowscript.h`](https://github.com/RubenNorgaard/flowscript/blob/main/c/flowscript.h) for the full API and `c/fsrun.c` for a complete
 host. The loader validates the whole image and every run-time operand, faults abort only
@@ -699,7 +722,7 @@ python3 c/codesize.py                     # VM code size for every switch combin
 cd c && make size                         # code size of the VM
 ```
 
-C VM footprint (default sizes): **about 34 KB** of code for Cortex-M4, or 23 KB without
+C VM footprint (default sizes): **about 35 KB** of code for Cortex-M4, or 23 KB without
 json (`FS_NO_JSON`) (`-Os`, Thumb-2, what a `--gc-sections` link keeps, measured with
 `c/codesize.py`; v1, ints only, was 6.6 KB), plus the C library's double-precision routines
 (soft-float on a Cortex-M4) and `floor ceil sqrt exp log pow fmod`; no data/bss of its own;
@@ -722,7 +745,7 @@ Define these when building the C VM to leave out what your programs never use:
 | `FS_NO_TIME` | `time` values, `now()` and the date built-ins | `start t every 30s` (timers are not times) |
 | `FS_NO_STR` | strings made at run time: `+` on strings, `str()`, `substr()`, `str` results and event arguments from the host, the string memory | string literals, e.g. `log("started", 3)`, `len()` and `find()` on them |
 | `FS_NO_TEXT` | text conversion of floats and times in scripts: `str(float)`, `str(time)`, `float("...")`, `time("...")` | both types and all their arithmetic; `int` to and from text |
-| `FS_NO_JSON` | `json` values (image format 7): about 11 KB of code (also left out by `FS_NO_STR`) | everything else |
+| `FS_NO_JSON` | `json` values (image formats 7 and 8): about 13 KB of code (also left out by `FS_NO_STR` and `FS_NO_FLOAT`) | everything else |
 
 `FS_MEM_BYTES` sets the memory for strings and json (at most 131068) and `FS_JSON_DEPTH`
 (default 16) how deeply json may nest; the C VM's stack use while it copies, compares or
@@ -740,15 +763,15 @@ them should link with `-ffunction-sections -Wl,--gc-sections`, so they and, with
 
 | Switches | VM code (Cortex-M4 `-Os`) | with `FS_NO_RECORD` | RAM per stored value |
 |---|---|---|---|
-| none | 33.8 KB + soft-float and libm | 31.1 KB | 9 bytes |
-| `FS_NO_JSON` | 22.7 KB + soft-float and libm | 19.7 KB | 9 bytes |
-| `FS_NO_STR` (no json either) | 18.9 KB + soft-float and libm | 16.0 KB | 9 bytes |
+| none | 35.5 KB + soft-float and libm | 31.7 KB | 9 bytes |
+| `FS_NO_JSON` | 22.8 KB + soft-float and libm | 19.8 KB | 9 bytes |
+| `FS_NO_STR` (no json either) | 19.1 KB + soft-float and libm | 16.1 KB | 9 bytes |
 | `FS_NO_TEXT FS_NO_JSON` | 19.6 KB + soft-float and libm | 16.6 KB | 9 bytes |
-| `FS_NO_STR FS_NO_TEXT` (e.g. `pct_pid`) | 16.9 KB + soft-float and libm | 14.0 KB | 9 bytes |
-| `FS_NO_TIME FS_NO_JSON` | 19.3 KB + soft-float and libm | 16.5 KB | 9 bytes |
-| `FS_NO_FLOAT FS_NO_JSON` | 20.0 KB | 17.1 KB | 9 bytes |
-| `FS_NO_FLOAT FS_NO_TIME FS_NO_JSON` | 15.5 KB | 12.8 KB | 5 bytes |
-| `FS_NO_FLOAT FS_NO_TIME FS_NO_STR FS_NO_TEXT` (e.g. the GPS tracker) | 13.1 KB | **10.6 KB**, needing only `memcpy memset memcmp strlen` | 5 bytes |
+| `FS_NO_STR FS_NO_TEXT` (e.g. `pct_pid`) | 17.1 KB + soft-float and libm | 14.1 KB | 9 bytes |
+| `FS_NO_TIME FS_NO_JSON` | 19.5 KB + soft-float and libm | 16.7 KB | 9 bytes |
+| `FS_NO_FLOAT` (no json either) | 20.2 KB | 17.2 KB | 9 bytes |
+| `FS_NO_FLOAT FS_NO_TIME` | 15.7 KB | 13.0 KB | 5 bytes |
+| `FS_NO_FLOAT FS_NO_TIME FS_NO_STR FS_NO_TEXT` (e.g. the GPS tracker) | 13.3 KB | **10.8 KB**, needing only `memcpy memset memcmp strlen` | 5 bytes |
 
 Monitor mode (`fs_set_observe_sink`, SPEC 10.5) adds about 2.8 KB to the recording
 builds, and only when the firmware calls it; parameter changes (`fs_set_params` and the
@@ -775,7 +798,7 @@ debugger's bytecode pane) shows the three budgets separately:
   for the largest program you plan to download. Recursion has no static bound and keeps
   the defaults.
 * **C VM code**: independent of the program, but set by the feature switches: about
-  33.8 KB with everything, 10.6 KB with the smallest set without recording (see the table above).
+  35.5 KB with everything, 10.8 KB with the smallest set without recording (see the table above).
 
 It also lists concrete savings: unused externs, functions, events, timers and globals,
 globals that could be constants, the cost of names, and the debug section (`-g`).

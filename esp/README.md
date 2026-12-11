@@ -79,8 +79,8 @@ old program and says why. Parameters are kept in NVS and survive both reboots an
 deploys (where the new program still has them). `deep_sleep` keeps the program's snapshot
 (state, variables, timers) in RTC memory.
 
-**Strings and json.** A script's strings and json values share 8 KB of memory on these
-boards (`CONFIG_FLOWSCRIPT_MEM_BYTES`): a URL or a long log line is one string, a parsed
+**Strings and json.** A script's strings and json values share 32 KB of memory on these
+boards (`CONFIG_FLOWSCRIPT_MEM_BYTES`; 8 KB before 0.16): a URL or a long log line is one string, a parsed
 reply one json value, of any size, as long as the values in use fit together.
 `flowscript run app.fs scenario --board xiao-esp32c6` runs a script on the desktop with the
 same memory, so it faults where the board would (11: out of memory, 12: a value bigger than

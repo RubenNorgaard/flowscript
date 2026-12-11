@@ -44,6 +44,23 @@ int fst_split_words(char *line, char **w, int max)
             while (j < len && line[j] != '"')
                 j += line[j] == '\\' ? 2 : 1;
             j = j + 1 < len ? j + 1 : len;
+        } else if (line[i] == '{' || line[i] == '[') {    /* json: to the matching bracket */
+            int level = 0;
+            while (j < len) {
+                if (line[j] == '"') {
+                    j++;
+                    while (j < len && line[j] != '"')
+                        j += line[j] == '\\' ? 2 : 1;
+                } else if (line[j] == '{' || line[j] == '[') {
+                    level++;
+                } else if ((line[j] == '}' || line[j] == ']') && --level == 0) {
+                    j++;
+                    break;
+                }
+                j++;
+            }
+            if (j > len)
+                j = len;
         }
         while (j < len && !is_ws((unsigned char)line[j]))
             j++;
@@ -146,6 +163,14 @@ int fst_parse_value(int t, const char *text, char *buf, int size, fs_value *out)
             strcpy(buf, text);
         }
         *out = fs_cstr(buf);
+        return 0;
+#endif
+#if FS_HAS_JSON
+    case FS_JSON:               /* json text, parsed by the VM (invalid text: fault 13) */
+        if ((int)strlen(text) >= size)
+            return -1;
+        strcpy(buf, text);
+        *out = fs_jsontext(buf);
         return 0;
 #endif
 #if FS_HAS_TIME

@@ -32,13 +32,15 @@ Trace lines:
 
 from .vm import VM, IDLE
 from . import values as V
+from . import jsonv as J
 
 WS = " \t\n\r\x0b\x0c\x1c\x1d\x1e\x1f"
 
 
 def split_words(line):
     """Words separated by whitespace; a word starting with '"' runs to the closing quote
-    (backslash escapes the next character). '#' outside quotes starts a comment."""
+    (backslash escapes the next character), one starting with '{' or '[' (json) to the
+    matching bracket (outside strings). '#' outside quotes starts a comment."""
     words = []
     i, n = 0, len(line)
     while i < n:
@@ -54,11 +56,40 @@ def split_words(line):
             while j < n and line[j] != '"':
                 j += 2 if line[j] == "\\" else 1
             j = min(j + 1, n)
+        elif c in "{[":
+            level = 0
+            while j < n:
+                if line[j] == '"':
+                    j += 1
+                    while j < n and line[j] != '"':
+                        j += 2 if line[j] == "\\" else 1
+                elif line[j] in "{[":
+                    level += 1
+                elif line[j] in "}]":
+                    level -= 1
+                    if level == 0:
+                        j += 1
+                        break
+                j += 1
+            j = min(j, n)
         while j < n and line[j] not in WS and line[j] != "#":
             j += 1
         words.append(line[i:j])
         i = j
     return words
+
+
+def json_word(v):
+    """json text in a scenario must be canonical (a replay shows the value as the VM holds
+    it, so the trace can only match then); invalid text is kept (the VM refuses it)."""
+    if isinstance(v, J.JText):
+        try:
+            c = J.canonical(v.b)
+        except V.ValueFault:
+            return v
+        if c != v.b:
+            raise ValueError("write json in scenarios in canonical form: %s" % c.decode("utf-8", "replace"))
+    return v
 
 
 def parse_scenario(text):
@@ -160,13 +191,13 @@ def run_scenario(prog, scenario_text, out, record=None, observe=None, str_bytes=
         if cmd == "extern":
             t = ext_types.get(args[0])
             if t is not None and t != V.NONE_TYPE:
-                stubs[args[0]] = V.parse_literal(t, args[1])
+                stubs[args[0]] = json_word(V.parse_literal(t, args[1]))
         elif cmd == "post":
             ev = prog.event_index(args[0])
             if ev < 0:
                 raise ValueError("unknown event %r" % args[0])
             ptypes = prog.events[ev][2]
-            vals = [V.parse_literal(t, a) for t, a in zip(ptypes, args[1:])]
+            vals = [json_word(V.parse_literal(t, a)) for t, a in zip(ptypes, args[1:])]
             vm.post(ev, *[v.b if isinstance(v, V.Str) else v for v in vals])
             run()
         elif cmd == "tick":
@@ -230,6 +261,8 @@ def replay_recording(prog, data, out, on_state=None):
             if getattr(result, "value", None) is not None:      # a refused str result
                 out("call %s(%s) -> %s" % (name, show_args(args), V.show(result.value)))
         else:
+            if isinstance(result, J.JBlob):
+                result = J.blob_value(result.b)
             out("call %s(%s) -> %s" % (name, show_args(args), V.show(result)))
 
     def on_timer(vm, i, start, ms, periodic):

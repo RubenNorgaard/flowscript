@@ -173,7 +173,7 @@ static int parse_value(int type, const char *word, size_t *used, fs_value *out)
     char *b = val_text + *used;
     if (fst_parse_value(type, word, b, (int)(sizeof val_text - *used), out))
         return -1;
-    if (out->type == FS_CSTR)
+    if (out->type == FS_CSTR || out->type == FS_JSONTEXT)
         *used += strlen(b) + 1;
     return 0;
 }
@@ -654,8 +654,11 @@ static void request(fsdev *d, char **w, int n)
                 ERR("arg argument %d: not a value of its type: %s", k + 1, w[2 + k]);
         if (!d->running)
             ERR("stopped the program is stopped");
-        if (fs_post(&d->vm, ev, args, n - 2) != FS_OK)
-            ERR("full the event queue is full");
+        k = fs_post(&d->vm, ev, args, n - 2);
+        if (k == FS_ERR_ARG)
+            ERR("arg an argument has the wrong type");
+        if (k != FS_OK)                     /* the fault (7 queue full, 11-14) is reported */
+            ERR("full the event was not queued (see the fault)");
         fsdev_run(d);
         out(d, "#FR ok\n");
     } else if (!strcmp(w[0], "observe") && n == 2 && (!strcmp(w[1], "on") || !strcmp(w[1], "off"))) {

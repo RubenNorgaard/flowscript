@@ -284,6 +284,8 @@ class VM:
 
     def host_value(self, v, t):
         """A value from the host as type t (allocates a str). Raises ValueFault."""
+        if t == V.JSON:
+            return self.json_value(v)
         if t == STR and isinstance(v, (str, bytes)):
             return self.alloc(v.encode("utf-8") if isinstance(v, str) else v)
         try:
@@ -304,16 +306,34 @@ class VM:
             raise V.ValueFault(V.TYPE_MISMATCH)       # a stale run-time string
         return v
 
+    def json_value(self, v):
+        """A json value from the host, made in VM memory: JText (text to parse), JBlob (the
+        binary form, from a recording), a json value of this VM (copied: the host must not
+        share it), or plain Python (None, bool, int, float, str, bytes, list, dict).
+        Raises ValueFault: 13 bad text, 14 too deep, 11/12 no room, 10 anything else."""
+        tv = type(v)
+        if tv is JText:
+            return J.Parser(self, v.b, self.json_depth).parse()
+        if tv is J.JBlob:
+            return J.from_blob(self, v.b, self.json_depth)
+        if tv is JArr or tv is JObj:
+            return J.copy(self, v)
+        if tv is V.Str:
+            if v.rt and self.heap.get(id(v)) is not v:
+                raise V.ValueFault(V.TYPE_MISMATCH)       # a stale run-time string
+            return v
+        return J.from_python(self, v, self.json_depth)
+
     def set_global(self, index, value):
         """Debugger/host: set a global (converted to its current type).  Parameters are refused:
         they change with set_params(), through their ranges and rules."""
         if index < len(self.prog.param_info):
             raise ValueError("'%s' is a parameter: change it with set_params()" % self.prog.param_info[index][0])
         old = self.globals[index]
-        if self.gdecl[index] == V.JSON:         # json: its text (parsed here) or a value
-            b = value.b if isinstance(value, JText) else value.encode() if isinstance(value, str) else value
-            new = J.Parser(self, bytes(b), self.json_depth).parse() if isinstance(b, (bytes, bytearray)) else b
-            self.globals[index] = new
+        if self.gdecl[index] == V.JSON:         # json: its text (the debugger), or a value
+            if isinstance(value, (str, bytes, bytearray)):
+                value = JText(value.encode() if isinstance(value, str) else bytes(value))
+            self.globals[index] = self.json_value(value)
         else:
             self.globals[index] = self.host_value(value, V.type_of(old))
         if self.obs:
@@ -1428,7 +1448,7 @@ _PYTYPE = {INT: int, FLOAT: float, STR: Str, TIME: Time, BOOL: bool}
 def _types_ok(args, ptypes):
     """The quick form of check_types: exact Python types (anything else: the full check)."""
     for a, t in zip(args, ptypes):
-        if type(a) is not _PYTYPE[t]:
+        if type(a) is not _PYTYPE.get(t):            # json: the full check
             return False
     return True
 

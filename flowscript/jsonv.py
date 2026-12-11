@@ -540,3 +540,237 @@ class Parser:
             if -2 ** 31 <= v < 2 ** 31:
                 return v
         return V.parse_float(t)
+
+
+# ---- the binary form (SPEC 10.2): recordings and snapshots ---------------------------------
+# A json value as it is in memory, so that rebuilding it takes exactly the same blocks: floats
+# keep all their bits and containers their capacity.
+#   0 null | 1 false | 2 true | 3 int: zigzag varint | 4 float: f64 | 5 string: varint n, bytes
+#   6 array: varint cap, varint count, count x value
+#   7 object: varint cap, varint count, count x (varint n, key bytes, value)
+import struct as _struct
+
+B_NULL, B_FALSE, B_TRUE, B_INT, B_FLOAT, B_STR, B_ARR, B_OBJ = range(8)
+
+
+class JBlob:
+    """A json value in the binary form, as a recording or snapshot carries it."""
+    __slots__ = ("b",)
+
+    def __init__(self, b):
+        self.b = bytes(b)
+
+    def __eq__(self, other):
+        return isinstance(other, JBlob) and other.b == self.b
+
+    def __hash__(self):
+        return hash(self.b)
+
+    def __repr__(self):
+        return "JBlob(%s)" % self.b.hex()
+
+
+def _varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def blob(v):
+    """The binary form of a json value."""
+    out = bytearray()
+    _blob(v, out)
+    return bytes(out)
+
+
+def _blob(v, out):
+    t = type(v)
+    if v is None:
+        out.append(B_NULL)
+    elif t is bool:
+        out.append(B_TRUE if v else B_FALSE)
+    elif t is int:
+        out.append(B_INT)
+        out += _varint(((v << 1) ^ (v >> 31)) & 0xFFFFFFFF)     # zigzag of an int32
+    elif t is float:
+        out.append(B_FLOAT)
+        out += _struct.pack("<d", v)
+    elif t is Str:
+        out.append(B_STR)
+        out += _varint(len(v.b)) + v.b
+    elif t is JArr:
+        out.append(B_ARR)
+        out += _varint(v.cap) + _varint(len(v.items))
+        for x in v.items:
+            _blob(x, out)
+    elif t is JObj:
+        out.append(B_OBJ)
+        out += _varint(v.cap) + _varint(len(v.d))
+        for k, x in v.d.values():
+            out += _varint(len(k.b)) + k.b
+            _blob(x, out)
+    else:
+        raise ValueFault(V.TYPE_MISMATCH)
+
+
+class BlobReader:
+    """Rebuilds a json value from its binary form in VM memory (in the order of copy():
+    each container before its entries, a key before its value).  A malformed form is fault
+    13, deeper than max_depth fault 14; memory faults as for any allocation."""
+
+    def __init__(self, mem, b, max_depth=JSON_DEPTH):
+        self.mem, self.b, self.i, self.max_depth = mem, b, 0, max_depth
+
+    def read(self):
+        v = self.value(0)
+        if self.i != len(self.b):
+            raise ValueFault(BAD_VALUE)
+        return v
+
+    def byte(self):
+        if self.i >= len(self.b):
+            raise ValueFault(BAD_VALUE)
+        self.i += 1
+        return self.b[self.i - 1]
+
+    def varint(self):
+        n = shift = 0
+        while True:
+            c = self.byte()
+            n |= (c & 0x7F) << shift
+            shift += 7
+            if not c & 0x80:
+                return n
+            if shift > 63:
+                raise ValueFault(BAD_VALUE)
+
+    def take(self, n):
+        if n > len(self.b) - self.i:
+            raise ValueFault(BAD_VALUE)
+        self.i += n
+        return self.b[self.i - n:self.i]
+
+    def value(self, level):
+        mem = self.mem
+        t = self.byte()
+        if t == B_NULL:
+            return None
+        if t in (B_FALSE, B_TRUE):
+            return t == B_TRUE
+        if t == B_INT:
+            z = self.varint()
+            v = (z >> 1) ^ -(z & 1)
+            if not -2 ** 31 <= v < 2 ** 31:
+                raise ValueFault(BAD_VALUE)
+            return v
+        if t == B_FLOAT:
+            return _struct.unpack("<d", self.take(8))[0]
+        if t == B_STR:
+            n = self.varint()
+            if n > 65535:
+                raise ValueFault(BAD_VALUE)
+            return mem.alloc(self.take(n))
+        if t not in (B_ARR, B_OBJ):
+            raise ValueFault(BAD_VALUE)
+        if level + 1 > self.max_depth:
+            raise ValueFault(TOO_DEEP)
+        cap, n = self.varint(), self.varint()
+        if n > cap or cap > 0xFFFF:
+            raise ValueFault(BAD_VALUE)
+        c = mem.new_container(t == B_ARR, cap)
+        mem.pins.append(c)
+        try:
+            for _ in range(n):
+                if t == B_ARR:
+                    c.items.append(self.value(level + 1))
+                    continue
+                kn = self.varint()
+                if kn > 65535:
+                    raise ValueFault(BAD_VALUE)
+                k = mem.alloc(self.take(kn))
+                mem.pins.append(k)
+                try:
+                    x = self.value(level + 1)
+                finally:
+                    mem.pins.pop()
+                if k.b in c.d:
+                    raise ValueFault(BAD_VALUE)
+                c.d[k.b] = [k, x]
+        finally:
+            mem.pins.pop()
+        return c
+
+
+def from_blob(mem, b, max_depth=JSON_DEPTH):
+    return BlobReader(mem, b, max_depth).read()
+
+
+# ---- from the host --------------------------------------------------------------------------
+def from_python(mem, v, max_depth=JSON_DEPTH, level=0):
+    """A json value from plain Python (None, bool, int, float, str, bytes, list, tuple, dict
+    with str keys), made in VM memory with exact capacities (as copy()).  An int outside the
+    int range becomes a float, as json_parse makes it.  Anything else is fault 10."""
+    t = type(v)
+    if v is None or t is bool or t is float:
+        return v
+    if t is int:
+        return v if -2 ** 31 <= v < 2 ** 31 else float(v)
+    if t is str or t is bytes:
+        return mem.alloc(v.encode("utf-8", "surrogateescape") if t is str else v)
+    if t is Str:
+        return v
+    if isinstance(v, (list, tuple, dict)):
+        if level + 1 > max_depth:
+            raise ValueFault(TOO_DEEP)
+        c = mem.new_container(not isinstance(v, dict), len(v))
+        mem.pins.append(c)
+        try:
+            if isinstance(v, dict):
+                for k, x in v.items():
+                    if not isinstance(k, str):
+                        raise ValueFault(V.TYPE_MISMATCH)
+                    ks = mem.alloc(k.encode("utf-8", "surrogateescape"))
+                    mem.pins.append(ks)
+                    try:
+                        c.d[ks.b] = [ks, from_python(mem, x, max_depth, level + 1)]
+                    finally:
+                        mem.pins.pop()
+            else:
+                for x in v:
+                    c.items.append(from_python(mem, x, max_depth, level + 1))
+        finally:
+            mem.pins.pop()
+        return c
+    raise ValueFault(V.TYPE_MISMATCH)
+
+
+class Scratch:
+    """Memory without limits, for reading json outside a VM (showing a recorded value,
+    checking that text is canonical)."""
+    def __init__(self):
+        self.pins = []
+
+    def alloc(self, b):
+        return Str(bytes(b))
+
+    def alloc_block(self, need):
+        pass
+
+    def new_container(self, is_array, cap):
+        return JArr(cap) if is_array else JObj(cap)
+
+
+def canonical(b):
+    """The canonical text of JSON text b (bytes); ValueFault if it is not valid."""
+    return text(Parser(Scratch(), bytes(b), 1 << 30).parse())
+
+
+def blob_value(b):
+    """The value of a binary form, outside a VM (for showing it)."""
+    return from_blob(Scratch(), b, 1 << 30)

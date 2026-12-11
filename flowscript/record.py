@@ -119,6 +119,40 @@ def enc_value(t, v):
     return varint(len(b)) + b
 
 
+def rec_value(t, v):
+    """A value in a recording frame: json in its binary form (exact), the rest as enc_value."""
+    if t == V.JSON:
+        return v.b if isinstance(v, J.JBlob) else J.blob(v)
+    return enc_value(t, v)
+
+
+def rec_dec(t, r):
+    """-> as dec_value, but JBlob (the binary form, read through) for json."""
+    if t == V.JSON:
+        start = r.pos
+        _skip_blob(r)
+        return J.JBlob(r.data[start:r.pos])
+    return dec_value(t, r)
+
+
+def _skip_blob(r):
+    t = r.byte()
+    if t == J.B_INT:
+        r.varint()
+    elif t == J.B_FLOAT:
+        r.take(8)
+    elif t == J.B_STR:
+        r.take(r.varint())
+    elif t in (J.B_ARR, J.B_OBJ):
+        r.varint()
+        for _ in range(r.varint()):
+            if t == J.B_OBJ:
+                r.take(r.varint())
+            _skip_blob(r)
+    elif t > J.B_OBJ:
+        raise ValueError("bad json value in the recording")
+
+
 def dec_value(t, r):
     """-> int, float, Time, bool, bytes for a str, or JText for json."""
     if t == V.JSON:
@@ -310,7 +344,7 @@ class Recorder:
 
     def post(self, event, values):
         ptypes = self.vm.prog.events[event][2]
-        self.emit(POST, varint(event) + b"".join(enc_value(t, v) for t, v in zip(ptypes, values)))
+        self.emit(POST, varint(event) + b"".join(rec_value(t, v) for t, v in zip(ptypes, values)))
 
     def postfail(self, code):
         self.emit(POSTFAIL, varint(code))
@@ -322,7 +356,7 @@ class Recorder:
         self.emit(EXPIRED, varint(timer))
 
     def result(self, ext, value):
-        self.emit(RESULT, varint(ext) + enc_value(self.vm.prog.externs[ext][3], value), flush=False)
+        self.emit(RESULT, varint(ext) + rec_value(self.vm.prog.externs[ext][3], value), flush=False)
 
     def xfault(self, ext, code, value=None):
         """An extern's result the VM refused; a str that was too long / didn't fit is kept."""
@@ -330,6 +364,8 @@ class Recorder:
         if code in (V.OUT_OF_STRINGS, V.STRING_TOO_LONG) and self.vm.prog.externs[ext][3] == STR:
             b = value.b if isinstance(value, Str) else value.encode("utf-8") if isinstance(value, str) else bytes(value)
             tail = varint(len(b)) + b
+        elif self.vm.prog.externs[ext][3] == V.JSON and isinstance(value, J.JText):
+            tail = varint(len(value.b)) + value.b          # json text the VM refused
         self.emit(XFAULT, varint(ext) + bytes([code]) + tail, flush=False)
 
     def clock(self, ms):
@@ -339,7 +375,7 @@ class Recorder:
         self.emit(RESET)
 
     def setg(self, index, value):
-        self.emit(SETG, varint(index) + enc_value(V.type_of(value), value))
+        self.emit(SETG, varint(index) + rec_value(self.vm.gdecl[index], value))
 
     def params(self, changes):
         """An accepted parameter change: [(parameter, value)]."""
@@ -483,11 +519,14 @@ class Replay:
             ext = r.varint()
             if ext >= len(self.prog.externs):
                 raise ReplayError("bad extern index in the recording")
-            self.results.append(("result", (ext, dec_value(self.prog.externs[ext][3], r))))
+            self.results.append(("result", (ext, rec_dec(self.prog.externs[ext][3], r))))
         elif tag == XFAULT:
             ext = r.varint()
             f = VMFault(r.byte())
-            f.value = Str(r.take(r.varint())) if r.pos < len(payload) else None
+            f.value = None
+            if r.pos < len(payload):
+                b = r.take(r.varint())
+                f.value = J.JText(b) if self.prog.externs[ext][3] == V.JSON else Str(b)
             self.results.append(("result", (ext, f)))
         elif tag == CLOCK:
             self.results.append(("clock", V.wrap64(r.svarint())))
@@ -505,7 +544,7 @@ class Replay:
             ev = r.varint()
             if ev >= len(self.prog.events):
                 raise ReplayError("bad event index in the recording")
-            vals = [dec_value(t, r) for t in self.prog.events[ev][2]]
+            vals = [rec_dec(t, r) for t in self.prog.events[ev][2]]
             vm.post(ev, *vals)
         elif tag == POSTFAIL:
             vm.report_fault(r.varint(), vm.cur_pc if vm.handler is not None else -1)
@@ -531,7 +570,7 @@ class Replay:
             i = r.varint()
             if i >= len(vm.globals):
                 raise ReplayError("bad global index in the recording")
-            vm.set_global(i, dec_value(V.type_of(vm.globals[i]), r))
+            vm.set_global(i, rec_dec(vm.gdecl[i], r))
         else:
             raise ReplayError("unknown frame tag %d" % tag)
 

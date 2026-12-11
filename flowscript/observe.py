@@ -18,17 +18,20 @@ them, and nothing needs to run.
 import struct
 
 from . import values as V
+from . import jsonv as J
 from .values import INT, FLOAT, STR, TIME, BOOL, NONE_TYPE, Str, Time
 from .record import Reader, frame, varint, zigzag, enc_value, dec_value
 
 __all__ = ["Monitor", "MonitorError", "OBS_TAGS", "is_observation"]
 
-OBS_VERSION = 3          # 2: bool values (type 5); a refused call result is 6 (it was 5)
+OBS_VERSION = 4          # 2: bool values (type 5); a refused call result is 6 (it was 5)
                          # 3: json values (type 6): written only for programs that use json
+                         # 4: json extern results; a refused call result is 255 (format-8 images)
 OSTART, OKEYFRAME, OSTATE, OGLOBALS, OHANDLER, OLOG, OEMIT, OCALL, OFAULT = range(16, 25)
 OBS_TAGS = {OSTART: "start", OKEYFRAME: "keyframe", OSTATE: "state", OGLOBALS: "globals",
             OHANDLER: "handler", OLOG: "log", OEMIT: "emit", OCALL: "call", OFAULT: "fault"}
 RESULT_NONE, RESULT_REFUSED = 4, 6      # an OCALL's result byte besides the type codes
+RESULT_REFUSED_4 = 255                  # ... in version 4 (6 is json there)
 VALUE_TYPES = (INT, FLOAT, STR, TIME, BOOL, V.JSON)
 
 
@@ -72,6 +75,10 @@ class Observer:
     def __init__(self, vm, sink):
         self.vm, self.sink = vm, sink
         self.dirty = set()
+        from .bytecode import features, FLAG_JSON, host_json
+        p = vm.prog
+        json = getattr(p, "format", 6) >= 7 and bool(features(p) & FLAG_JSON)    # (a format-7 image)
+        self.version = 4 if json and host_json(p) else 3 if json else 2
 
     def emit(self, tag, payload=b""):
         self.sink(frame(tag, payload))
@@ -79,9 +86,7 @@ class Observer:
     def header(self):
         vm, p = self.vm, self.vm.prog
         name = p.name if getattr(p, "name", None) else ""
-        from .bytecode import features, FLAG_JSON
-        json = getattr(p, "format", 6) >= 7 and bool(features(p) & FLAG_JSON)    # (a format-7 image)
-        out = bytes([3 if json else 2]) + text(name) + varint(p.version & 0xFFFF)
+        out = bytes([self.version]) + text(name) + varint(p.version & 0xFFFF)
         out += struct.pack("<I", vm.image_hash) + varint(len(vm.globals))
         out += bytes(vm.gdecl)
         out += text(p.states[vm.state] if vm.state is not None else "")
@@ -134,11 +139,13 @@ class Observer:
         name, _argc, _pt, ret = self.vm.prog.externs[ext]
         out = text(name) + varint(len(args)) + b"".join(tagged(a) for a in args)
         if refused is not None:
-            out += bytes([RESULT_REFUSED]) + varint(refused)
+            out += bytes([RESULT_REFUSED_4 if self.version >= 4 else RESULT_REFUSED]) + varint(refused)
             if refused in (V.OUT_OF_STRINGS, V.STRING_TOO_LONG) and ret == STR:
                 b = (refused_value.b if isinstance(refused_value, Str) else
                      refused_value.encode("utf-8") if isinstance(refused_value, str) else bytes(refused_value))
                 out += text(b)
+            elif ret == V.JSON and isinstance(refused_value, J.JText):
+                out += text(refused_value.b)              # json text the VM refused
         elif ret == NONE_TYPE:
             out += bytes([RESULT_NONE])
         else:
@@ -274,7 +281,10 @@ class Monitor:
                     result = None
                 elif rt == self.refused_code:
                     code = r.varint()
-                    result = Refused(code, Str(_text(r)) if r.pos < len(payload) else None)
+                    kept = _text(r) if r.pos < len(payload) else None
+                    is_json = self.program is not None and any(
+                        e[0] == name and e[3] == V.JSON for e in self.program.externs)
+                    result = Refused(code, None if kept is None else J.JText(kept) if is_json else Str(kept))
                 elif rt in VALUE_TYPES and (rt != BOOL or self.stream_version >= 2) and \
                         (rt != V.JSON or self.stream_version >= 3):
                     result = _value(rt, r)
@@ -301,7 +311,7 @@ class Monitor:
         if not 1 <= version <= OBS_VERSION:
             raise MonitorError("observation stream version %d (this reader knows 1..%d)" % (version, OBS_VERSION))
         self.stream_version = version
-        self.refused_code = 5 if version == 1 else RESULT_REFUSED
+        self.refused_code = 5 if version == 1 else RESULT_REFUSED_4 if version >= 4 else RESULT_REFUSED
         self.name = _text(r).decode("utf-8", "replace") or None
         self.version = r.varint()
         self.image_hash = r.unpack("I")

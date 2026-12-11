@@ -158,7 +158,13 @@ static void qset(fs_qentry *e, int j, fs_value v) { e->types[j] = v.type; e->arg
 static int ptype(uint32_t packed, int i) { return (int)((packed >> (2 * i)) & 3u); }
 static int ptype_m(uint32_t packed, uint32_t mask, int i)
 {
-    return (mask >> i) & 1u ? FS_BOOL : ptype(packed, i);
+    if ((mask >> i) & 1u)                       /* type bits 00: bool, 01: json (format 8) */
+#if FS_HAS_JSON
+        return ptype(packed, i) == 1 ? FS_JSON : FS_BOOL;
+#else
+        return FS_BOOL;                         /* (fs_load refuses json without FS_HAS_JSON) */
+#endif
+    return ptype(packed, i);
 }
 
 /* signature tables (format 5: no bool masks) */
@@ -646,15 +652,32 @@ static int type_built(int t)
     return (t != FS_FLOAT || FS_HAS_FLOAT) && (t != FS_TIME || FS_HAS_TIME) && (t != FS_JSON || FS_HAS_JSON);
 }
 
-/* The n packed parameter types are all built.  host_str: the values come from
- * the host (event arguments), so a str would be copied into string memory. */
-static int types_built(uint32_t packed, int n, int host_str)
+/* Check n packed parameter types (mask: the bool / json bits): FS_ERR_LIMIT for an
+ * encoding the format doesn't have (json needs format 8, json == 2), FS_ERR_FEATURE if a
+ * type isn't built.  host_str: the values come from the host (event arguments), so a str
+ * would be copied into string memory. */
+static int check_ptypes(const fs_vm *vm, uint32_t packed, uint32_t mask, int n, int host_str)
 {
     int i;
-    for (i = 0; i < n; i++)
-        if (!type_built(ptype(packed, i)) || (host_str && ptype(packed, i) == FS_STR && !FS_HAS_STR))
-            return 0;
-    return 1;
+    for (i = 0; i < n; i++) {
+        int t = ptype(packed, i);
+        if ((mask >> i) & 1u) {
+#if FS_HAS_JSON
+            if (t > (vm->json == 2 ? 1 : 0))
+                return FS_ERR_LIMIT;
+            if (t == 1)
+                continue;                       /* json (built) */
+#else
+            (void)vm;
+            if (t != 0)
+                return t == 1 ? FS_ERR_FEATURE : FS_ERR_LIMIT;
+#endif
+            continue;                           /* bool */
+        }
+        if (!type_built(t) || (host_str && t == FS_STR && !FS_HAS_STR))
+            return FS_ERR_FEATURE;
+    }
+    return FS_OK;
 }
 
 /* Reserve `n` bytes at *off; returns pointer or NULL if out of bounds. */
@@ -685,6 +708,7 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
     size_t off, n;
     uint16_t ns, flags;
     unsigned i;
+    int err;
     const uint8_t *p;
 
     if (!vm)
@@ -725,10 +749,10 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
         return img ? FS_ERR_MAGIC : FS_ERR_ARG;
     if (memcmp(img, "FSB1", 4) != 0)
         return FS_ERR_MAGIC;
-    if (rd16(img + 4) < 5 || rd16(img + 4) > 7)
+    if (rd16(img + 4) < 5 || rd16(img + 4) > 8)
         return FS_ERR_VERSION;
     vm->bools = rd16(img + 4) >= 6;
-    vm->json = rd16(img + 4) >= 7;
+    vm->json = rd16(img + 4) >= 8 ? 2 : rd16(img + 4) >= 7;   /* 2: json at the host boundary too */
     vm->ext_stride = vm->bools ? 12 : 8;
     if (len < 40)
         return FS_ERR_TRUNCATED;
@@ -829,10 +853,12 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
         const uint8_t *x = EXT(vm, i);
         if (rd16(x) >= ns)
             return FS_ERR_INDEX;
-        if (x[2] > 16 || (x[3] > FS_NONE_TYPE && !(x[3] == FS_BOOL && vm->bools)))
+        if (x[2] > 16 || (x[3] > FS_NONE_TYPE && !(x[3] == FS_BOOL && vm->bools) &&
+                          !(x[3] == FS_JSON && vm->json == 2)))
             return FS_ERR_LIMIT;
-        if (!types_built(rd32(x + 4), x[2], 0) ||
-            (x[3] != FS_NONE_TYPE && !type_built(x[3])) || (x[3] == FS_STR && !FS_HAS_STR))
+        if ((err = check_ptypes(vm, rd32(x + 4), ext_mask(vm, (int)i), x[2], 0)) != FS_OK)
+            return err;
+        if ((x[3] != FS_NONE_TYPE && !type_built(x[3])) || (x[3] == FS_STR && !FS_HAS_STR))
             return FS_ERR_FEATURE;
     }
     for (i = 0; i < vm->n_events; i++) {
@@ -840,8 +866,9 @@ int fs_load(fs_vm *vm, const uint8_t *img, size_t len)
             return FS_ERR_INDEX;
         if (vm->events_tab[6 * i + 2] > FS_MAX_EVENT_ARGS)
             return FS_ERR_LIMIT;
-        if (!types_built(rd16(vm->events_tab + 6 * i + 4), vm->events_tab[6 * i + 2], 1))
-            return FS_ERR_FEATURE;
+        if ((err = check_ptypes(vm, rd16(vm->events_tab + 6 * i + 4), ev_mask(vm, (int)i),
+                                vm->events_tab[6 * i + 2], 1)) != FS_OK)
+            return err;
     }
     for (i = 0; i < vm->n_states; i++)
         if (rd16(vm->states_tab + 2 * i) >= ns)
@@ -1419,8 +1446,64 @@ static char *str_data(fs_vm *vm, fs_value s)
 #endif /* FS_HAS_STR */
 
 /* A value from the host as type t (vm.py host_value).  Returns 0 or a fault code. */
+#if FS_HAS_JSON
+static int j_isobj(const uint32_t *p);
+static int j_copy(fs_vm *vm, jpins *jp, int si);
+
+/* ref names a container in memory (a json value the host was given and passes back) */
+static int cont_valid(const fs_vm *vm, int32_t ref)
+{
+    uint32_t w = (uint32_t)(-1 - ref), cap;
+    if (ref >= 0 || w + 2 > vm->str_top || !(vm->strmem[w] & 0x80000000u))
+        return 0;
+    cap = vm->strmem[w] & 0x7FFFu;
+    return w + 2 + cap * (j_isobj(vm->strmem + w) ? 4u : 3u) <= vm->str_top;
+}
+
+/* a json value from the host: text to parse, a scalar, null, or a container of this VM
+ * (copied: the VM's values are never shared) */
+static int host_json(fs_vm *vm, fs_value v, fs_value *out)
+{
+    jpins jp;
+    int err;
+    switch (v.type) {
+    case FS_NULL: case FS_INT: case FS_BOOL:
+#if FS_HAS_FLOAT
+    case FS_FLOAT:
+#endif
+        *out = v;
+        return 0;
+    case FS_CSTR:
+        return alloc_str(vm, v.as.c, strlen(v.as.c), out, NULL, 0);
+    case FS_STR:
+        if (!str_valid(vm, v.as.s))
+            return FS_FAULT_TYPE;
+        *out = v;
+        return 0;
+    case FS_JSONTEXT:
+        jp.n = 0;
+        return json_parse(vm, &jp, v.as.c, (uint32_t)strlen(v.as.c), out);
+    case FS_JSON:
+        if (!cont_valid(vm, v.as.s))
+            return FS_FAULT_TYPE;
+        jp.pins[0] = v;
+        jp.n = 1;
+        if ((err = j_copy(vm, &jp, 0)) != 0)
+            return err;
+        *out = jp.pins[jp.n - 1];
+        return 0;
+    default:
+        return FS_FAULT_TYPE;
+    }
+}
+#endif
+
 static int host_value(fs_vm *vm, fs_value v, int t, fs_value *out)
 {
+#if FS_HAS_JSON
+    if (t == FS_JSON)
+        return host_json(vm, v, out);
+#endif
 #if FS_HAS_FLOAT
     if (t == FS_FLOAT && v.type == FS_INT) {
         *out = fs_float((double)v.as.i);
@@ -1480,6 +1563,31 @@ int fs_format(const fs_vm *vm, fs_value v, char *buf, int size)
 #if FS_HAS_STR
     case FS_CSTR:
         return quote(v.as.c, (int)strlen(v.as.c), buf, size);
+#endif
+#if FS_HAS_JSON
+    case FS_JSONTEXT: {                         /* the text as given (bytes >= 0x80 as \xNN) */
+        static const char hex[] = "0123456789abcdef";
+        const unsigned char *c = (const unsigned char *)v.as.c;
+        int o = 0, k;
+        n = 0;
+        for (; *c; c++) {
+            char e[4];
+            int m = 1;
+            e[0] = (char)*c;
+            if (*c >= 0x80) {
+                e[0] = '\\';
+                e[1] = 'x';
+                e[2] = hex[*c >> 4];
+                e[3] = hex[*c & 15];
+                m = 4;
+            }
+            for (k = 0; k < m; k++, n++)
+                if (o < size - 1)
+                    buf[o++] = e[k];
+        }
+        buf[o] = 0;
+        return n;
+    }
 #endif
     default:
         n = 0;
@@ -2277,6 +2385,74 @@ static int json_parse(fs_vm *vm, jpins *jp, const char *ext, uint32_t n, fs_valu
     *out = jp->pins[jp->n - 1];
     return 0;
 }
+
+/* ---- reading json from the host (fs_json_*) ---- */
+static uint32_t *host_cont(const fs_vm *vm, fs_value v)
+{
+    if (!vm || !vm->loaded || v.type != FS_JSON || !cont_valid(vm, v.as.s))
+        return NULL;
+    return (uint32_t *)JP(vm, v);
+}
+
+int fs_json_kind(const fs_vm *vm, fs_value v)
+{
+    uint32_t *p;
+    switch (v.type) {
+    case FS_NULL: return FS_JSON_NULL;
+    case FS_BOOL: return FS_JSON_BOOL;
+    case FS_INT: return FS_JSON_NUMBER;
+#if FS_HAS_FLOAT
+    case FS_FLOAT: return FS_JSON_NUMBER;
+#endif
+    case FS_STR: return FS_JSON_STRING;
+    case FS_JSON:
+        p = host_cont(vm, v);
+        return !p ? -1 : j_isobj(p) ? FS_JSON_OBJECT : FS_JSON_ARRAY;
+    default: return -1;
+    }
+}
+
+int fs_json_len(const fs_vm *vm, fs_value v)
+{
+    uint32_t *p = host_cont(vm, v);
+    return p ? (int)p[1] : 0;
+}
+
+fs_value fs_json_index(const fs_vm *vm, fs_value v, int i)
+{
+    uint32_t *p = host_cont(vm, v);
+    if (!p || i < 0 || (uint32_t)i >= p[1])
+        return v_null();
+    return ent_get(j_val(p, (uint32_t)i));
+}
+
+const char *fs_json_key(const fs_vm *vm, fs_value v, int i, uint16_t *len_out)
+{
+    uint32_t *p = host_cont(vm, v);
+    int n;
+    const char *k;
+    if (!p || !j_isobj(p) || i < 0 || (uint32_t)i >= p[1])
+        return NULL;
+    k = jbytes(vm, v_str((int32_t)j_ent(p, (uint32_t)i)[0]), &n);
+    if (len_out)
+        *len_out = (uint16_t)n;
+    return k;
+}
+
+fs_value fs_json_get(const fs_vm *vm, fs_value v, const char *key)
+{
+    uint32_t *p = host_cont(vm, v), i;
+    size_t kn = key ? strlen(key) : 0;
+    if (!p || !j_isobj(p) || !key)
+        return v_null();
+    for (i = 0; i < p[1]; i++) {
+        int n;
+        const char *q = jbytes(vm, v_str((int32_t)j_ent(p, i)[0]), &n);
+        if ((size_t)n == kn && memcmp(q, key, kn) == 0)
+            return ent_get(j_val(p, i));
+    }
+    return v_null();
+}
 #else
 static int json_format(const fs_vm *vm, fs_value v, char *buf, int size)
 {
@@ -2287,6 +2463,53 @@ static int json_format(const fs_vm *vm, fs_value v, char *buf, int size)
     return 0;
 }
 #endif /* FS_HAS_JSON */
+
+#if FS_HAS_RECORD && FS_HAS_JSON
+/* the binary form of a json value (recordings, SPEC 10.2): as it is in memory, floats with
+ * all their bits and containers with their capacity, so a replay rebuilds it exactly */
+static void out_jblob(fs_out *o, fs_vm *vm, fs_value v)
+{
+    int n;
+    switch (v.type) {
+    case FS_NULL: out_byte(o, 0); return;
+    case FS_BOOL: out_byte(o, v.as.i ? 2u : 1u); return;
+    case FS_INT: out_byte(o, 3); out_zig(o, v.as.i); return;
+#if FS_HAS_FLOAT
+    case FS_FLOAT: {
+        uint64_t u;
+        memcpy(&u, &v.as.f, sizeof(u));
+        out_byte(o, 4);
+        out_le(o, u, 8);
+        return;
+    }
+#endif
+    case FS_STR: {
+        const char *p = jbytes(vm, v, &n);
+        out_byte(o, 5);
+        out_varint(o, (uint64_t)n);
+        out_put(o, p, (size_t)n);
+        return;
+    }
+    case FS_JSON: {
+        uint32_t *p = JP(vm, v), i;
+        int obj = j_isobj(p);
+        out_byte(o, obj ? 7u : 6u);
+        out_varint(o, p[0] & 0x7FFFu);
+        out_varint(o, p[1]);
+        for (i = 0; i < p[1]; i++) {
+            if (obj) {
+                const char *k = jbytes(vm, v_str((int32_t)j_ent(p, i)[0]), &n);
+                out_varint(o, (uint64_t)n);
+                out_put(o, k, (size_t)n);
+            }
+            out_jblob(o, vm, ent_get(j_val(p, i)));
+        }
+        return;
+    }
+    default: out_byte(o, 0); return;
+    }
+}
+#endif
 
 #if FS_HAS_RECORD
 /* a value of declared type t, without a type tag (frames) */
@@ -2602,6 +2825,18 @@ static void out_session(fs_out *o, const fs_vm *vm)
         out_value(o, vm, vm->gtypes[i], gget(vm, (int)i));
 }
 
+/* a value in a recording frame: json in its binary form, the rest as out_value */
+static void out_rec_value(fs_out *o, const fs_vm *vm, int t, fs_value v)
+{
+#if FS_HAS_JSON
+    if (t == FS_JSON) {
+        out_jblob(o, (fs_vm *)vm, v);
+        return;
+    }
+#endif
+    out_value(o, vm, t, v);
+}
+
 static void out_payload(fs_out *o, const fs_vm *vm, const rec_frame *f)
 {
     out_byte(o, (unsigned)f->tag);
@@ -2613,7 +2848,7 @@ static void out_payload(fs_out *o, const fs_vm *vm, const rec_frame *f)
         uint32_t mask = ev_mask(vm, f->event);
         out_varint(o, (uint64_t)f->event);
         for (i = 0; i < n; i++)
-            out_value(o, vm, ptype_m(types, mask, i), qget(f->entry, i));
+            out_rec_value(o, vm, ptype_m(types, mask, i), qget(f->entry, i));
         break;
     }
     case TAG_POSTFAIL: out_varint(o, (uint64_t)f->code); break;
@@ -2630,7 +2865,7 @@ static void out_payload(fs_out *o, const fs_vm *vm, const rec_frame *f)
     case TAG_EXPIRED: case TAG_STEPS: out_varint(o, (uint64_t)f->num); break;
     case TAG_RESULT:
         out_varint(o, (uint64_t)f->ext);
-        out_value(o, vm, EXT(vm, f->ext)[3], f->value);
+        out_rec_value(o, vm, EXT(vm, f->ext)[3], f->value);
         break;
     case TAG_XFAULT:
         out_varint(o, (uint64_t)f->ext);
@@ -2647,6 +2882,13 @@ static void out_payload(fs_out *o, const fs_vm *vm, const rec_frame *f)
 #endif
                 out_value(o, vm, FS_STR, f->value);
         }
+#if FS_HAS_JSON
+        else if (EXT(vm, f->ext)[3] == FS_JSON && f->value.type == FS_JSONTEXT) {
+            size_t n = strlen(f->value.as.c);   /* json text the VM refused */
+            out_varint(o, n);
+            out_put(o, f->value.as.c, n);
+        }
+#endif
         break;
     default: break;                             /* RESET: no payload */
     }
@@ -3158,10 +3400,12 @@ static void finish(fs_vm *vm)
 #if FS_HAS_RECORD
 #define OBS_VERSION 2            /* 2: bool values; a refused call result is 6 (1: 5) */
 #define OBS_VERSION_JSON 3       /* 3: json values (type 6), for format-7 images */
+#define OBS_VERSION_HOSTJSON 4   /* 4: json extern results, refused is 255 (format 8) */
 enum { OBS_START = 16, OBS_KEYFRAME, OBS_STATE, OBS_GLOBALS, OBS_HANDLER, OBS_LOG, OBS_EMIT,
        OBS_CALL, OBS_FAULT };
 #define OBS_RESULT_NONE    4
 #define OBS_RESULT_REFUSED 6
+#define OBS_RESULT_REFUSED_4 255                /* stream version 4 (6 is json there) */
 
 typedef struct {
     int tag;
@@ -3221,7 +3465,7 @@ static void out_where(fs_out *o, const fs_vm *vm, int h)
 static void out_obs_header(fs_out *o, const fs_vm *vm)
 {
     unsigned i;
-    out_byte(o, vm->json ? OBS_VERSION_JSON : OBS_VERSION);
+    out_byte(o, vm->json == 2 ? OBS_VERSION_HOSTJSON : vm->json ? OBS_VERSION_JSON : OBS_VERSION);
     out_cstr(o, fs_program_name(vm));
     out_varint(o, vm->prog_version);
     out_le(o, vm->image_hash, 4);
@@ -3273,7 +3517,7 @@ static void obs_payload(fs_out *o, const fs_vm *vm, const obs_frame *f)
         if (f->tag == OBS_CALL) {
             int ret = EXT(vm, f->idx)[3];
             if (f->code) {
-                out_byte(o, OBS_RESULT_REFUSED);
+                out_byte(o, vm->json == 2 ? OBS_RESULT_REFUSED_4 : OBS_RESULT_REFUSED);
                 out_varint(o, (uint64_t)f->code);
                 /* a str that was too long / didn't fit is kept, as in XFAULT */
                 if ((f->code == FS_FAULT_STR_LONG || f->code == FS_FAULT_NO_STRINGS) && ret == FS_STR) {
@@ -3284,6 +3528,10 @@ static void obs_payload(fs_out *o, const fs_vm *vm, const obs_frame *f)
 #endif
                         out_value(o, vm, FS_STR, f->result);
                 }
+#if FS_HAS_JSON
+                else if (ret == FS_JSON && f->result.type == FS_JSONTEXT)
+                    out_cstr(o, f->result.as.c);        /* json text the VM refused */
+#endif
             } else if (ret == FS_NONE_TYPE) {
                 out_byte(o, OBS_RESULT_NONE);
             } else {
@@ -3491,9 +3739,18 @@ static const fs_value *arg_view(fs_vm *vm, int n, fs_value *tmp)
 static int check_types(const fs_value *args, int n, uint32_t types, uint32_t mask)
 {
     int i;
-    for (i = 0; i < n; i++)
-        if (args[i].type != ptype_m(types, mask, i))
+    for (i = 0; i < n; i++) {
+        int t = ptype_m(types, mask, i), a = args[i].type;
+#if FS_HAS_JSON
+        if (t == FS_JSON) {                 /* null, a scalar or a container */
+            if (a == FS_TIME || a > FS_NULL || a == FS_CSTR)
+                return FS_FAULT_TYPE;
+            continue;
+        }
+#endif
+        if (a != t)
             return FS_FAULT_TYPE;
+    }
     return 0;
 }
 

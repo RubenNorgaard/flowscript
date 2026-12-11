@@ -390,6 +390,150 @@ static void test_json(const char *path)
 }
 #endif
 
+#if FS_HAS_JSON
+/* fetch(which): 0 text, 1 bad text, 2 a string, 3 null, 4 the json value look() saw last,
+ * 5 deep text, 6 a float */
+static fs_value looked;
+static char look_text[512];
+static fs_value x_fetch(fs_vm *vm, const fs_value *args, int argc, void *user)
+{
+    (void)vm; (void)argc; (void)user;
+    switch (args[0].as.i) {
+    case 0: return fs_jsontext("{\"name\": \"pump\", \"on\": true, \"list\": [1, 2.5, null, \"x\"]}");
+    case 1: return fs_jsontext("{\"name\" \"pump\"}");
+    case 2: return fs_cstr("plain");
+    case 3: return fs_null();
+    case 4: return looked;
+    case 5: return fs_jsontext("[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]");
+    default: return fs_float(0.25);
+    }
+}
+
+/* look(doc): walks doc with the accessors into look_text; returns the kind */
+static void walk(fs_vm *vm, fs_value v)
+{
+    char buf[64];
+    size_t at = strlen(look_text);
+    int k = fs_json_kind(vm, v), i;
+    if (k == FS_JSON_ARRAY || k == FS_JSON_OBJECT) {
+        snprintf(look_text + at, sizeof(look_text) - at, k == FS_JSON_ARRAY ? "[" : "{");
+        for (i = 0; i < fs_json_len(vm, v); i++) {
+            if (k == FS_JSON_OBJECT) {
+                uint16_t n = 0;
+                const char *key = fs_json_key(vm, v, i, &n);
+                at = strlen(look_text);
+                snprintf(look_text + at, sizeof(look_text) - at, "%.*s=", (int)n, key);
+            }
+            walk(vm, fs_json_index(vm, v, i));
+            at = strlen(look_text);
+            snprintf(look_text + at, sizeof(look_text) - at, ";");
+        }
+        at = strlen(look_text);
+        snprintf(look_text + at, sizeof(look_text) - at, k == FS_JSON_ARRAY ? "]" : "}");
+        return;
+    }
+    fs_format(vm, v, buf, sizeof(buf));
+    snprintf(look_text + at, sizeof(look_text) - at, "%d:%s", k, buf);
+}
+
+static fs_value x_look(fs_vm *vm, const fs_value *args, int argc, void *user)
+{
+    (void)argc; (void)user;
+    look_text[0] = 0;
+    looked = args[0];
+    walk(vm, args[0]);
+    return fs_int(fs_json_kind(vm, args[0]));
+}
+
+static void test_hostjson(const char *path)
+{
+    static fs_vm hvm;
+    static uint8_t img[65536], bad[65536];
+    static char buf[512];
+    FILE *f = fopen(path, "rb");
+    size_t len;
+    int go, got, faults;
+    fs_value a;
+    if (!f) {
+        failures++;
+        printf("FAIL: cannot open %s\n", path);
+        return;
+    }
+    len = fread(img, 1, sizeof(img), f);
+    fclose(f);
+    CHECK(img[4] == 8);
+    memcpy(bad, img, len);
+    bad[4] = 7;                                   /* json in signatures needs format 8 */
+    CHECK(fs_load(&hvm, bad, len) == FS_ERR_LIMIT);
+    fs_set_callbacks(&hvm, NULL, on_fault, NULL);
+    CHECK(fs_load(&hvm, img, len) == FS_OK);
+    CHECK(fs_extern_ret(&hvm, fs_extern_id(&hvm, "fetch")) == FS_JSON);
+    fs_bind(&hvm, "fetch", x_fetch);
+    fs_bind(&hvm, "look", x_look);
+    go = fs_event_id(&hvm, "go");
+    got = fs_event_id(&hvm, "got");
+    CHECK(fs_event_arg_type(&hvm, got, 0) == FS_JSON);
+    fs_start(&hvm);
+    fs_run(&hvm, 10000);
+
+    a = fs_int(0);                                /* text from the host */
+    fs_post(&hvm, go, &a, 1);
+    fs_run(&hvm, 10000);
+    CHECK(strcmp(look_text, "{name=3:\"pump\";on=1:true;list=[2:1;2:2.5;0:null;3:\"x\";];}") == 0);
+    CHECK(fs_global(&hvm, 1).as.i == FS_JSON_OBJECT);
+    CHECK(fs_json_get(&hvm, fs_global(&hvm, 0), "on").type == FS_BOOL);
+    CHECK(fs_json_get(&hvm, fs_global(&hvm, 0), "nope").type == FS_NULL);
+    CHECK(fs_json_index(&hvm, fs_global(&hvm, 0), 9).type == FS_NULL);
+    CHECK(fs_json_key(&hvm, fs_global(&hvm, 0), 3, NULL) == NULL);
+    CHECK(fs_json_len(&hvm, fs_int(3)) == 0 && fs_json_kind(&hvm, fs_time(0)) == -1);
+
+    a = fs_int(4);                                /* a value the VM gave back: copied */
+    fs_post(&hvm, go, &a, 1);
+    fs_run(&hvm, 10000);
+    fs_format(&hvm, fs_global(&hvm, 0), buf, sizeof(buf));
+    CHECK(strcmp(buf, "{\"name\":\"pump\",\"on\":true,\"list\":[1,2.5,null,\"x\"]}") == 0);
+
+    faults = n_faults;
+    a = fs_int(1);                                /* bad text: fault 13, doc unchanged */
+    fs_post(&hvm, go, &a, 1);
+    fs_run(&hvm, 10000);
+    CHECK(n_faults == faults + 1 && last_fault == FS_FAULT_VALUE);
+    fs_format(&hvm, fs_global(&hvm, 0), buf, sizeof(buf));
+    CHECK(strncmp(buf, "{\"name\"", 7) == 0);
+    a = fs_int(5);                                /* too deep: fault 14 */
+    fs_post(&hvm, go, &a, 1);
+    fs_run(&hvm, 10000);
+    CHECK(last_fault == FS_FAULT_JSON_DEPTH);
+
+    a = fs_int(2);                                /* scalars */
+    fs_post(&hvm, go, &a, 1);
+    fs_run(&hvm, 10000);
+    CHECK(fs_global(&hvm, 0).type == FS_STR && fs_global(&hvm, 1).as.i == FS_JSON_STRING);
+    a = fs_int(3);
+    fs_post(&hvm, go, &a, 1);
+    fs_run(&hvm, 10000);
+    CHECK(fs_global(&hvm, 0).type == FS_NULL && fs_global(&hvm, 1).as.i == FS_JSON_NULL);
+    a = fs_int(6);
+    fs_post(&hvm, go, &a, 1);
+    fs_run(&hvm, 10000);
+    CHECK(fs_global(&hvm, 0).type == FS_FLOAT && fs_global(&hvm, 1).as.i == FS_JSON_NUMBER);
+
+    a = fs_jsontext("[1, {\"k\": [true]}]");    /* an event argument as text */
+    CHECK(fs_post(&hvm, got, &a, 1) == FS_OK);
+    fs_run(&hvm, 10000);
+    CHECK(strcmp(look_text, "[2:1;{k=[1:true;];};]") == 0);
+    a = fs_jsontext("[1,");
+    CHECK(fs_post(&hvm, got, &a, 1) == FS_ERR_MEM);  /* refused (fault 13 reported) */
+    CHECK(last_fault == FS_FAULT_VALUE);
+    a = fs_time(5);
+    CHECK(fs_post(&hvm, got, &a, 1) == FS_ERR_ARG);
+    a = fs_int(7);
+    CHECK(fs_post(&hvm, got, &a, 1) == FS_OK);
+    fs_run(&hvm, 10000);
+    CHECK(fs_global(&hvm, 0).type == FS_INT && fs_global(&hvm, 0).as.i == 7);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     static fs_vm vm;
@@ -401,8 +545,8 @@ int main(int argc, char **argv)
     a[0] = fs_int(11);
     a[1] = fs_int(22);
 
-    if (argc < 2 || argc > 4 || !(f = fopen(argv[1], "rb"))) {
-        fprintf(stderr, "usage: test_api api.fsb [params.fsb [json.fsb]]\n");
+    if (argc < 2 || argc > 5 || !(f = fopen(argv[1], "rb"))) {
+        fprintf(stderr, "usage: test_api api.fsb [params.fsb [json.fsb [hostjson.fsb]]]\n");
         return 2;
     }
     len = fread(img, 1, sizeof(img), f);
@@ -657,6 +801,8 @@ int main(int argc, char **argv)
 #if FS_HAS_JSON
     if (argc >= 4)
         test_json(argv[3]);
+    if (argc >= 5)
+        test_hostjson(argv[4]);
 #endif
 
     if (failures) {

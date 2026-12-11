@@ -270,8 +270,6 @@ class Compiler:
                 self.define(item["name"], t, item)
                 self.check_params(item["params"], item)
                 ptypes = self.param_types(item)
-                if JSON in ptypes or item.get("returns") == "json":
-                    raise self.err("json in extern signatures is not supported yet", item)
                 ret = self.type_code(item["returns"], item) if item.get("returns") else None
                 self.externs[item["name"]] = (len(p.externs), len(item["params"]), ptypes, ret)
                 p.externs.append((item["name"], len(item["params"]), tuple(ptypes),
@@ -283,8 +281,6 @@ class Compiler:
                 if len(params) > MAX_EVENT_ARGS:
                     raise self.err("events can have at most %d parameters" % MAX_EVENT_ARGS, item)
                 ptypes = self.param_types(item)
-                if JSON in ptypes:
-                    raise self.err("json event parameters are not supported yet", item)
                 self.events[item["name"]] = (len(p.events), len(params), params, ptypes)
                 p.events.append((item["name"], len(params), tuple(ptypes)))
             elif t == "timer":
@@ -1031,7 +1027,10 @@ class Compiler:
         if len(args) != argc:
             raise self.err("event '%s' takes %d argument(s), got %d" % (name, argc, len(args)), s)
         for a, prm, pt in zip(args, params, ptypes):
-            self.expr(a, pt, "%s(%s %s):" % (name, TYPE_NAMES[pt], prm))
+            if pt == JSON:                   # the queued event owns its own copy
+                self.json_value(a, "%s(json %s):" % (name, prm))
+            else:
+                self.expr(a, pt, "%s(%s %s):" % (name, TYPE_NAMES[pt], prm))
         self.emit("EMIT", idx, s)
 
     def timer_index(self, s):

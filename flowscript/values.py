@@ -607,6 +607,9 @@ def unquote(text):
 def parse_literal(t, text):
     """A value of type t from its text (scenario files, debugger). Raises ValueError."""
     text = text.strip()
+    if t == JSON:                   # json text, parsed when the VM takes it
+        from .jsonv import JText
+        return JText(text.encode("utf-8", "surrogateescape"))
     if t == BOOL:
         if text in ("true", "false"):
             return text == "true"

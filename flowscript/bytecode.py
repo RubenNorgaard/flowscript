@@ -6,10 +6,11 @@ See SPEC.md section 8 for the normative description.
 import struct
 from collections import namedtuple
 
-from .values import pack_value, unpack_value, TYPE_NAMES, NONE_TYPE, BOOL, show, BUILTINS, type_of
+from .values import pack_value, unpack_value, TYPE_NAMES, NONE_TYPE, BOOL, JSON, show, BUILTINS, type_of
 
 MAGIC = b"FSB1"
-FORMAT_VERSION = 7   # 7: json (an image without json is still written as format 6)
+FORMAT_VERSION = 8   # 7: json; 8: json in extern and event signatures (an image is written
+                     # in the oldest format that holds it: 6 without json, 7 without host json)
 OLDEST_FORMAT = 5    # format 5 (before bool): comparisons and logic give int 0/1
 HEADER_SIZE = 40
 FLAG_DEBUG = 1
@@ -75,20 +76,31 @@ FAULTS = {
 
 def pack_types(types):
     """Parameter types, 2 bits each (int 0, float 1, str 2, time 3), first parameter lowest;
-    a bool is 0 here and set in bool_mask()."""
+    a bool is 0 here and a json 1 (format 8), both marked in bool_mask()."""
     v = 0
     for i, t in enumerate(types):
-        v |= (0 if t == BOOL else t) << (2 * i)
+        v |= (0 if t == BOOL else 1 if t == JSON else t) << (2 * i)
     return v
 
 
 def bool_mask(types):
-    """Format 6: bit i set if parameter i is a bool."""
-    return sum(1 << i for i, t in enumerate(types) if t == BOOL)
+    """Format 6: bit i set if parameter i is a bool (format 8: or a json)."""
+    return sum(1 << i for i, t in enumerate(types) if t in (BOOL, JSON))
 
 
 def unpack_types(v, n, mask=0):
-    return tuple(BOOL if mask >> i & 1 else (v >> (2 * i)) & 3 for i in range(n))
+    """mask bit set: a bool if the 2 type bits are 0, a json if they are 1 (format 8)."""
+    out = []
+    for i in range(n):
+        bits = (v >> (2 * i)) & 3
+        out.append((JSON if bits == 1 else BOOL) if mask >> i & 1 else bits)
+    return tuple(out)
+
+
+def host_json(prog):
+    """json in an extern's or event's signature: the image needs format 8."""
+    return (any(JSON in ts or r == JSON for _n, _a, ts, r in prog.externs) or
+            any(JSON in ts for _n, _a, ts in prog.events))
 
 
 class Param(namedtuple("Param", "name type default lo hi help")):
@@ -260,8 +272,8 @@ class Program:
             strs += struct.pack("<H", len(b)) + b + b"\x00"
         feats = features(self)
         fmt = self.format
-        if fmt >= 6:                 # json needs format 7; without it the image stays format 6
-            fmt = 7 if feats & FLAG_JSON else 6
+        if fmt >= 6:                 # json needs format 7, host json 8; else the image stays format 6
+            fmt = 8 if host_json(self) else 7 if feats & FLAG_JSON else 6
         header = MAGIC + struct.pack(
             "<HHHHHHHHHHHHIHHHH", fmt, (FLAG_DEBUG if debug else 0) | feats, name_idx,
             self.version & 0xFFFF, len(strings), len(self.globals), len(self.externs),
@@ -327,6 +339,8 @@ class Program:
             n, a, mask, ts = struct.unpack_from("<HBBH", data, off)
             p.events.append((p.strings[n], a, unpack_types(ts, a, mask if ver >= 6 else 0)))
             off += 6
+        if ver < 8 and host_json(p):
+            raise ValueError("json in an extern or event signature needs image format 8")
         for _ in range(nst):
             p.states.append(p.strings[struct.unpack_from("<H", data, off)[0]])
             off += 2
@@ -403,6 +417,7 @@ def features(prog):
         need.add("json")
     if "json" in need:
         need.add("str-result")              # json_parse, json_text, kind() make strings
+        need.add(FLOAT)                     # ... and a json number may be a float
     return ((FLAG_FLOAT if FLOAT in need else 0) | (FLAG_TIME if TIME in need else 0) |
             (FLAG_STR if "str-result" in need else 0) | (FLAG_TEXT if "text" in need else 0) |
             (FLAG_JSON if "json" in need else 0))

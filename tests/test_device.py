@@ -189,7 +189,7 @@ class Sim(_SimBoard):
         self.assertEqual(frames, [])
 
     def test_long_strings(self):
-        # the board's string memory (8 KB): long text and many strings; a keyframe carries it
+        # the board's memory (32 KB): long text and many strings; a keyframe carries it
         src = """flow longtext
 param str word = "w"
 event button(bool pressed)
@@ -205,7 +205,7 @@ initial state main:
         self.dev.deploy(src, board="sim")
         self.assertEqual(self.dev.warnings, [])
         st = self.dev.status()
-        self.assertEqual(st["limits"], {"mem_bytes": 8192})
+        self.assertEqual(st["limits"], {"mem_bytes": 32768})
         self.dev.params(word="0123456789")
         self.dev.send("sim button 1")
         self.dev.request("hello")
@@ -221,6 +221,32 @@ initial state main:
             mon.feed(decode_frame_line(f[4:].encode()))
         self.assertEqual(mon["text"], "0123456789" * 300)
         self.assertNotIn("frame-dropped", [n.kind for n in self.dev.notices])
+
+    def test_json_events(self):
+        # json event arguments from Python values or console text; status shows json globals
+        src = """flow devjson
+event got(json doc, int n)
+json last
+int total = 0
+initial state main:
+    on got(doc, n):
+        last = doc
+        total = total + n + len(doc["list"])
+        info "got {kind(doc)}"
+"""
+        self.dev.deploy(src)
+        self.dev.post("got", {"list": [1, "b c", None], "t": 2.5, "u": "\u00e9"}, 3)
+        self.dev.request('post got {"list": [true]} 1')
+        with self.assertRaises(DeviceError) as cm:
+            self.dev.request("post got {\"list\": [} 1")
+        self.assertEqual(cm.exception.code, "full")
+        self.dev.request("hello")
+        self.assertEqual([n.words[1] for n in self.dev.notices if n.kind == "log"], ['"got object"'] * 2)
+        self.assertIn(13, [int(n.words[0]) for n in self.dev.notices if n.kind == "fault"])
+        st = self.dev.status()
+        self.assertEqual(st["globals"], [{"list": [True]}, 8])
+        self.dev.post("got", {"list": [1, "b c", None], "t": 2.5, "u": "\u00e9"}, 0)
+        self.assertEqual(self.dev.status()["globals"][0], {"list": [1, "b c", None], "t": 2.5, "u": "\u00e9"})
 
     def test_cli(self):
         src = os.path.join(self.dir, "b.fs")

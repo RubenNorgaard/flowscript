@@ -1,0 +1,21 @@
+post go
+extern fetch {"items":[1,2.5,"a b",null,true],"nested":{"k":[{},[]]},"u":"é"}
+post go
+post got {"x":1} 3
+post got [1,2,3] 1
+post got "just a string" 2
+post got 42 1
+post got null 0
+post got {"bad":} 1
+post got [[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]] 1
+extern pick [1,{"z":2}]
+post ask
+post relay
+dump
+extern fetch {"bad"
+post go
+extern fetch "plain"
+post go
+extern fetch [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]
+post many 200
+dump

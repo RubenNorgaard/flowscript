@@ -68,16 +68,41 @@ def fmt_value(v):
             raise ValueError("FlowScript times are UTC: pass a timezone-aware datetime")
         d = v - _EPOCH
         return V.fmt_time((d.days * 86400 + d.seconds) * 1000 + d.microseconds // 1000)
+    if v is None or isinstance(v, (list, tuple, dict)):     # json: compact text, one word
+        import json
+        return json.dumps(v, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     raise TypeError("not a FlowScript value: %r" % (v,))
 
 
 _TIME = re.compile(r"^-?\d{4,}-\d\d-\d\dT")
 
 
+def _json_value(text):
+    """json as fs_format writes it (canonical text, bytes >= 0x80 as \\xNN) -> plain Python."""
+    import json
+    out, i, n = bytearray(), 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\" and i + 1 < n:
+            if text[i + 1] == "x":
+                out.append(int(text[i + 2:i + 4], 16))
+                i += 4
+                continue
+            out += text[i:i + 2].encode()
+            i += 2
+            continue
+        out += c.encode("utf-8")
+        i += 1
+    return json.loads(out.decode("utf-8", "replace"))
+
+
 def parse_value(text):
-    """A value fsd wrote: int, float, bool, str (quoted) or time (ISO, as datetime)."""
+    """A value fsd wrote: int, float, bool, str (quoted), time (ISO, as datetime) or json
+    (null, an array or an object, as plain Python)."""
     if text in ("true", "false"):
         return text == "true"
+    if text == "null" or text[:1] in ("[", "{"):
+        return _json_value(text)
     if text.startswith('"'):
         return V.unquote(text).decode("utf-8", "replace")
     if _TIME.match(text):

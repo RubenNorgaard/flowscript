@@ -106,6 +106,8 @@ trip per call would make every handler as slow as the network.
 * `post R|* EVENT ARG ...`: queues an event for R, or for every running runner that
   declares it (`*`). The reply is `ok N`, the number that took it. A free-running runner
   then runs to idle. Built-in events (`boot`, `enter`, `exit`, `params`) can't be posted.
+  A json argument is JSON text (`post R reply {"status": 200, "items": [1, 2]} 200`): a
+  word starting with `{` or `[` runs to its matching bracket, spaces included.
 * **Free-running** (`clock R wall`): `now()` is wall time, and fsd advances the timers
   every `-t` ms (default 10).
 * **Lock-step** (`clock R external`): time moves only on `run T [R ...]`.
@@ -165,7 +167,8 @@ Requests: `hello` (`ok fsdev 1 BOARD loaded|empty NAME`), `status` (`run`, `boar
 `limit mem_bytes N` (the VM's memory for strings and json; older firmware: `str_bytes`), `image HASH NAME SLOT`, `state`,
 `param NAME VALUE`, `global I VALUE` (a value ends in `...` if the device had no heap to show it whole), `fault ...`, `stat ...`),
 `params NAME VALUE ...` (atomic, as on fsd; kept in the device's store), `start`, `stop`,
-`reset`, `post EVENT ARGS`, `observe on|off` (kept across reboots; a keyframe first; the
+`reset`, `post EVENT ARGS` (json arguments as JSON text, as on fsd; `err full` if the VM
+refused one, the fault follows), `observe on|off` (kept across reboots; a keyframe first; the
 frame buffer is taken from the heap while observing, `err mem` if there is no room), and deploy:
 
 ```

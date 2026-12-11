@@ -1,4 +1,4 @@
-# FlowScript — Language & Bytecode Specification (v8)
+# FlowScript — Language & Bytecode Specification (v9)
 
 FlowScript is a small, event-driven scripting language for describing the *internal
 flow* of a larger system. The host system (firmware written in C, a Python service, …)
@@ -50,6 +50,12 @@ deep equality, `json_text` and `json_parse`. json values are copied like other v
 share the VM's memory with strings, now named `FS_MEM_BYTES` (`FS_STR_BYTES` still works;
 7.1). Images that use json are format 7 (8); the others stay format 6, so older VMs still
 run them.
+v9 (0.16) lets json cross to the host (7.3): extern parameters and results and event
+parameters can be json. The host hands over JSON text (`fs_jsontext`) or a value, and reads
+what it is given with `fs_json_*` (C) or as plain Python. Images with json in a signature
+are format 8 (8); recordings carry json values in an exact binary form (10.2), and
+observation streams of format-8 programs are version 4 (10.5). A json program now needs
+floats (a json number may be one), so `FS_NO_FLOAT` builds have no json.
 
 ---
 
@@ -305,9 +311,9 @@ an exponent and fits the int range, else into a float; `\uXXXX` escapes become U
 surrogate pair as one character, a lone surrogate is fault 13); a key given twice keeps
 the last value at the first key's place.
 
-**Where json is not allowed** (compile errors): as a parameter, in extern and event
-signatures (planned), as a condition (`if j:`; compare instead), with `+` and the other
-operators.
+**Where json is not allowed** (compile errors): as a parameter, as a condition (`if j:`;
+compare instead), with `+` and the other operators. Externs and events can take and return
+json (7.3); `raise_event` hands the event a copy.
 
 ## 4. Program structure (top level)
 
@@ -837,6 +843,54 @@ one at fault; `.fault` for a fault code). `machine["name"] = value` and the debu
 parameters before the start; `flowscript params FILE` lists them (type, default, range,
 help) and the rules. `flowscript compile --no-help` leaves the help text out of the image.
 
+### 7.3 json and the host
+
+Extern parameters and results and event parameters can be json (image format 8):
+
+```flowscript
+extern http_get(str url) -> json
+extern publish(str topic, json body)
+event reply(json doc, int status)
+```
+
+**Into the VM** (an extern's result, an event argument): the VM makes the value in its own
+memory, as `json_parse` would: containers exactly as large as needed, made before their
+entries, in order. Making it can fault like `json_parse`: 13 for invalid text, 14 for
+deeper than `FS_JSON_DEPTH`, 11/12 for no room. A refused extern result faults the
+handler at the call; a refused event argument is not queued (`fs_post` returns
+`FS_ERR_MEM`, the fault is reported, as for a str that doesn't fit). A wrong type is 10
+(an extern) or `FS_ERR_ARG` (`fs_post`).
+
+| C (`fs_value`) | Python | becomes |
+|---|---|---|
+| `fs_jsontext(text)` | `JText(bytes)` | the parsed text (RFC 8259, as `json_parse`) |
+| `fs_null()` | `None` | null |
+| `fs_bool`, `fs_int`, `fs_float` | `bool`, `int`, `float` | that scalar (a Python int outside the int range: a float) |
+| `fs_cstr(s)` | `str`, `bytes` | a string |
+| a json value the VM gave the host | `list`, `tuple`, `dict` (str keys) | a copy |
+
+**Out of the VM** (an extern's arguments, an emitted event's arguments, `fs_global`): the
+host reads the VM's value in place; it is valid until the VM runs again (as `fs_str`). C:
+
+```c
+int  fs_json_kind(const fs_vm *vm, fs_value v);   /* FS_JSON_NULL, _BOOL, _NUMBER, _STRING,
+                                                     _ARRAY, _OBJECT; -1 not a json value */
+int  fs_json_len(const fs_vm *vm, fs_value v);    /* entries of an array or object, else 0 */
+fs_value fs_json_index(const fs_vm *vm, fs_value v, int i);       /* entry i, else null    */
+fs_value fs_json_get(const fs_vm *vm, fs_value v, const char *key); /* an object's key    */
+const char *fs_json_key(const fs_vm *vm, fs_value v, int i, uint16_t *len); /* key i / NULL */
+```
+
+Scalars are plain values (`FS_INT`, `FS_FLOAT`, `FS_BOOL`, `FS_STR`: read with `fs_str`,
+`FS_NULL`); `fs_json_index` walks an object's values in key order too, and `fs_format`
+gives the canonical text. Python externs and `on_event` get `None`, `bool`, `int`,
+`float`, `str`, `list` and `dict` (copies).
+
+**Text interfaces.** In scenarios (`post`, `extern`), `#FC post` (FSD.md) and `fsd`, a json
+argument is JSON text; a word starting with `{` or `[` runs to its matching bracket, so it
+may contain spaces. A scenario writes it in canonical form (3.3): a replay shows the
+values the VM made, so only then do the traces match.
+
 ## 8. Bytecode file format (`.fsb`)
 
 All integers little-endian. Strings are stored as `u16 len, bytes, 0x00` so a C host
@@ -845,7 +899,8 @@ can point straight into the buffer.
 ```
 Header (40 bytes)
   0  u8[4]  magic "FSB1"
-  4  u16    format version (7 with json, else 6; formats 5 and 6 are still loaded, see below)
+  4  u16    format version (8 with json in an extern or event signature, 7 with other json,
+                              else 6; formats 5 to 7 are still loaded, see below)
   6  u16    flags            bit0: debug section present
                               bit1: needs float values     (refused by FS_NO_FLOAT builds)
                               bit2: needs time values      (refused by FS_NO_TIME builds)
@@ -855,8 +910,9 @@ Header (40 bytes)
                               bit4: converts floats or times to or from text: str(float),
                                     str(time), float(str), time(str)
                                     (refused by FS_NO_TEXT builds)
-                              bit5: uses json (format 7; refused by FS_NO_JSON and
-                                    FS_NO_STR builds)
+                              bit5: uses json (format 7; refused by FS_NO_JSON,
+                                    FS_NO_STR and FS_NO_FLOAT builds); bits 1 and 3 are
+                                    set with it
   8  u16    program name     (string index, 0xFFFF = none)
  10  u16    program version
  12  u16    n_strings
@@ -904,7 +960,8 @@ are absolute `u16`).
 Type codes: 0 int, 1 float, 2 str, 3 time, 5 bool, 6 json; an extern's return type 4 =
 returns nothing. Parameter types are packed 2 bits each, the first parameter in the lowest bits
 (externs up to 16 parameters, events up to 8); a bool parameter is the bit of its
-position in the bool mask (its 2 bits are 0). A global's 8 bytes are an i64 for int (the
+position in the bool mask (its 2 bits are 0); in format 8 a parameter whose mask bit is set
+and whose 2 bits are 1 is json (other values are refused). A global's 8 bytes are an i64 for int (the
 low 32 bits are used) and time, an IEEE double for float, 0 or 1 for bool, and the
 string-table index for str; for json 0 (null) or 1 + the string-table index of its
 canonical text (3.3), which the VM parses when it resets (a value that doesn't fit in
@@ -915,6 +972,11 @@ non-UTF-8). A bool parameter has no range. Parameters cannot be json.
 compiler writes it only for programs that use json (bit 5), so a program without json is
 format 6 and runs on older VMs. A format-6 image with any of these is refused or faults
 with 5 as a bad opcode.
+
+**Format 8** is format 7 plus json in signatures: an extern's return type 6 and json
+parameters (above). The compiler writes it only when a signature has json, so other json
+programs stay format 7. A format-7 image with either is refused (`FS_ERR_LIMIT`), and
+0.15 VMs refuse format 8 (`FS_ERR_VERSION`).
 
 **Format 5** images (0.6 to 0.9) have no bool: no bool masks (an extern entry is 8
 bytes, an event's mask byte is reserved), no type 5, no `PUSHB` and no built-ins 37 and
@@ -1076,8 +1138,18 @@ of frames, each `varint length` followed by that many bytes: `u8 tag`, then the 
 `varint` is LEB128 (7 bits a byte, low first, bit 7 = more); `zigzag` maps signed to
 unsigned (0, -1, 1, -2 … → 0, 1, 2, 3 …). Inside frames a value is encoded by the type
 the image declares for it, without a tag: int zigzag varint, float f64, time zigzag
-varint (ms), str varint length + bytes, bool one byte (0 or 1), json varint length + its
-canonical text.
+varint (ms), str varint length + bytes, bool one byte (0 or 1), json in its **binary
+form**:
+
+```
+0 null | 1 false | 2 true | 3 int: zigzag varint | 4 float: f64 | 5 string: varint n, bytes
+6 array: varint capacity, varint n, n × value
+7 object: varint capacity, varint n, n × { varint key length, key bytes, value }
+```
+
+It is the value as it is in memory (float bits, the containers' capacities), so the replay
+makes it with exactly the same memory as the run. Format-7 recordings of 0.15 wrote a
+json SETG as a varint length and its canonical text.
 
 | tag | frame | payload | when |
 |---|---|---|---|
@@ -1089,7 +1161,7 @@ canonical text.
 | 6 | EXPIRED | varint timer | `timer_expired(timer)` on an active timer |
 | 7 | STEPS | varint n | the steps since the previous input (see below) |
 | 8 | RESULT | varint extern, the value by the extern's return type | an extern returned (not for externs without a result) |
-| 9 | XFAULT | varint extern, u8 fault[, a refused str: varint len, bytes] | the VM refused an extern's result |
+| 9 | XFAULT | varint extern, u8 fault[, a refused str (fault 11/12), or json text (any fault): varint len, bytes] | the VM refused an extern's result |
 | 10 | CLOCK | zigzag ms | `now()` read the clock |
 | 11 | RESET | – | `reset()` |
 | 12 | SETG | varint global, the value by its type | the debugger set a global (Python) |
@@ -1168,13 +1240,15 @@ the value as in 10.2. Values of globals carry no tag: the header declares their 
 | 20 | HANDLER | text state, text event (the handler's), varint n, n × tagged argument |
 | 21 | LOG | `u8` level, text template, varint n, n × tagged value |
 | 22 | EMIT | text event, varint n, n × tagged argument (`raise_event`) |
-| 23 | CALL | text extern, varint n, n × tagged argument, then the result: a tagged value; `4` (the extern returns nothing); or `6`, varint fault, and for fault 11/12 of a str extern the refused text |
+| 23 | CALL | text extern, varint n, n × tagged argument, then the result: a tagged value; `4` (the extern returns nothing); or the refused marker (`6`; `255` in version 4), varint fault, and the refused text for fault 11/12 of a str extern and for json text of a json extern |
 | 24 | FAULT | varint code, text state, text event (of the handler it aborted; empty outside one), zigzag pc |
 
 Version 2 (0.10) added bool values (type 5) and moved CALL's refused marker from `5` to
 `6`; a reader accepts version 1 streams, where the marker is `5` and there are no bools.
 Version 3 (0.15) adds json values (type 6, a tagged one also for null); it is written
 only for programs that use json (format-7 images), so other streams stay version 2.
+Version 4 (0.16) is written for format-8 images: an extern's result can be json (type 6),
+so the refused marker is `255`.
 
 When they are written:
 

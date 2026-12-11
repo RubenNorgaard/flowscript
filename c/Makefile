@@ -22,7 +22,7 @@ fsd: fsd.c fs_text.c fs_text.h flowscript.c flowscript.h
 # the device runtime on a desktop (fsdev.c with the "sim" board): tests, trying scripts
 # the "sim" board: the ESP32 boards' limits (flowscript/boards/esp32_devkit.fsh @limits)
 fsdev-sim: fsdev_sim.c fsdev.c fsdev.h fsble.c fsble.h fswifi.c fswifi.h fs_text.c fs_text.h flowscript.c flowscript.h
-	$(CC) $(ASANFLAGS) -DFS_MEM_BYTES=8192 -Werror -o $@ fsdev_sim.c fsdev.c fsble.c fswifi.c fs_text.c flowscript.c -lm
+	$(CC) $(ASANFLAGS) -DFS_MEM_BYTES=32768 -Werror -o $@ fsdev_sim.c fsdev.c fsble.c fswifi.c fs_text.c flowscript.c -lm
 
 fsd-asan: fsd.c fs_text.c fs_text.h flowscript.c flowscript.h
 	$(CC) $(ASANFLAGS) $(FSD_FLAGS) -Werror -o $@ fsd.c fs_text.c flowscript.c -lm
@@ -85,7 +85,8 @@ test: fsrun fsrun-asan test_api switches $(VARIANTS)
 	cd .. && $(PYTHON) -m flowscript compile tests/api/api.fs -o c/test_api.fsb > /dev/null
 	cd .. && $(PYTHON) -m flowscript compile tests/api/params.fs -o c/test_params.fsb > /dev/null
 	cd .. && $(PYTHON) -m flowscript compile tests/api/json.fs -o c/test_json.fsb > /dev/null
-	./test_api test_api.fsb test_params.fsb test_json.fsb
+	cd .. && $(PYTHON) -m flowscript compile tests/api/hostjson.fs -o c/test_hostjson.fsb > /dev/null
+	./test_api test_api.fsb test_params.fsb test_json.fsb test_hostjson.fsb
 	cd .. && $(PYTHON) tests/conformance.py
 
 fuzz: fsrun-asan fsrun-bigmem
@@ -94,7 +95,7 @@ fuzz: fsrun-asan fsrun-bigmem
 	cd .. && $(PYTHON) tests/fuzz_json.py -n 5 --runner fsrun-asan
 
 clean:
-	rm -f fsrun fsrun-asan test_api test_api.fsb test_params.fsb test_json.fsb flowscript.o $(VARIANTS)
+	rm -f fsrun fsrun-asan test_api test_api.fsb test_params.fsb test_json.fsb test_hostjson.fsb flowscript.o $(VARIANTS)
 	rm -rf *.dSYM
 
 .PHONY: all asan size test fuzz clean switches

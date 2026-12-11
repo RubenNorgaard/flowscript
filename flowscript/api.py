@@ -26,6 +26,7 @@ from .compiler import compile_ast
 from .lexer import FlowError
 from .parser import parse
 from . import values as V
+from . import jsonv as _J
 from .vm import VM, ParamError
 
 __all__ = ["compile", "load", "Machine", "Replay", "CompileError", "Diagnostic", "Fault", "ParamError"]
@@ -110,6 +111,8 @@ def load(data):
 def _to_py(v):
     if isinstance(v, V.Str):
         return v.text
+    if isinstance(v, (_J.JArr, _J.JObj)):          # json: plain lists and dicts (copies)
+        return _J.to_python(v)
     if isinstance(v, V.Time):
         return _EPOCH + _dt.timedelta(milliseconds=v.ms)
     return v

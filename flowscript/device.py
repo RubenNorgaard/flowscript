@@ -302,7 +302,7 @@ class Device:
 
     def status(self):
         """{"run", "board", "image", "program", "slot", "state", "params", "globals", "faults", "stats",
-        "limits"}  (limits: the VM's, e.g. {"mem_bytes": 8192}; empty from older firmware).
+        "limits"}  (limits: the VM's, e.g. {"mem_bytes": 32768}; empty from older firmware).
         A value the device had to cut (no heap for it: it ends in "...") is None."""
         self.request("status")
         st = {"params": {}, "globals": [], "faults": [], "stats": {}, "state": None, "image": None,

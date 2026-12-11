@@ -167,8 +167,9 @@ typedef char fs_mem_bytes_at_most_131068[(FS_STR_WORDS <= 0x7FFFu) ? 1 : -1];
 #else
 #define FS_HAS_TEXT 1
 #endif
-/* FS_NO_JSON leaves out json values (image format 7); without FS_HAS_STR there is no json */
-#if defined(FS_NO_JSON) || !FS_HAS_STR
+/* FS_NO_JSON leaves out json values (image format 7); without FS_HAS_STR or FS_HAS_FLOAT
+ * there is no json (a json number may be a float) */
+#if defined(FS_NO_JSON) || !FS_HAS_STR || !FS_HAS_FLOAT
 #define FS_HAS_JSON 0
 #else
 #define FS_HAS_JSON 1
@@ -234,6 +235,8 @@ typedef char fs_mem_bytes_at_most_131068[(FS_STR_WORDS <= 0x7FFFu) ? 1 : -1];
                                    format 7).  A json value that is a scalar is just that
                                    value (FS_INT, FS_FLOAT, FS_STR, FS_BOOL) or FS_NULL. */
 #define FS_NULL  7              /* json null */
+#define FS_JSONTEXT 8           /* host -> VM only: NUL-terminated JSON text, parsed into a json
+                                   value (extern results, fs_post arguments); see fs_jsontext() */
 #define FS_BOOL  5              /* true/false in as.i (1/0); image format 6.  A host may give an
                                    FS_INT where a bool is expected (non-zero: true) and an
                                    FS_BOOL where an int is (1/0) */
@@ -250,7 +253,7 @@ typedef struct {
 #endif
         int32_t s;              /* FS_STR: >= 0 image string, < 0 run-time string */
 #if FS_HAS_STR
-        const char *c;          /* FS_CSTR                                        */
+        const char *c;          /* FS_CSTR, FS_JSONTEXT                           */
 #endif
     } as;
 } fs_value;
@@ -267,7 +270,13 @@ static inline fs_value fs_time(int64_t ms) { fs_value v; v.type = FS_TIME; v.as.
 /* A C string handed to the VM, which copies it into string memory (the pointer
  * only has to be valid until the extern returns / fs_post returns). */
 static inline fs_value fs_cstr(const char *s) { fs_value v; v.type = FS_CSTR; v.as.c = s ? s : ""; return v; }
+/* json from the host (image format 8): JSON text the VM parses into memory (invalid text:
+ * fault 13), json null, or any scalar (fs_int, fs_float, fs_bool, fs_cstr for a string).
+ * The text must be the host's own (not an fs_str() pointer: parsing may move the VM's
+ * strings); like fs_cstr, it only has to stay valid until the call returns. */
+static inline fs_value fs_jsontext(const char *s) { fs_value v; v.type = FS_JSONTEXT; v.as.c = s ? s : ""; return v; }
 #endif
+static inline fs_value fs_null(void) { fs_value v; memset(&v, 0, sizeof(v)); v.type = FS_NULL; return v; }
 
 /* How the VM stores a value inside fs_vm: the payload only.  The type tag lives
  * in a parallel byte array (gtypes, stypes, fs_qentry.types), so a stored value
@@ -599,6 +608,22 @@ fs_value fs_empty_str(void);
  * (an FS_CSTR is shown like a str).
  * Writes at most size-1 bytes + NUL; returns the full length. */
 int  fs_format(const fs_vm *vm, fs_value v, char *buf, int size);
+#if FS_HAS_JSON
+/* Reading a json value the VM gave the host (an extern argument, an emitted event's
+ * argument, fs_global): the values returned are valid as long as v is (strings: as
+ * fs_str).  Containers keep their entries in order (an object: insertion order). */
+#define FS_JSON_NULL   0
+#define FS_JSON_BOOL   1
+#define FS_JSON_NUMBER 2        /* FS_INT or FS_FLOAT */
+#define FS_JSON_STRING 3        /* FS_STR: read it with fs_str */
+#define FS_JSON_ARRAY  4
+#define FS_JSON_OBJECT 5
+int  fs_json_kind(const fs_vm *vm, fs_value v);            /* FS_JSON_*, -1 not a json value */
+int  fs_json_len(const fs_vm *vm, fs_value v);             /* entries of an array/object, else 0 */
+fs_value fs_json_index(const fs_vm *vm, fs_value v, int i);   /* entry i (array or object), else null */
+fs_value fs_json_get(const fs_vm *vm, fs_value v, const char *key);  /* an object's key, else null */
+const char *fs_json_key(const fs_vm *vm, fs_value v, int i, uint16_t *len_out); /* key i, or NULL */
+#endif
 /* Text -> value with the VM's own rules (same as float("...") / time("...")).
  * Return 0 on success, -1 if the text is invalid. */
 #if FS_HAS_FLOAT
